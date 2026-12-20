@@ -57,7 +57,8 @@ export class Recorder {
     }
     // Fragmentado mientras graba: se escribe en orden y sobrevive a un cierre inesperado.
     this.output = new Output({ format: new Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 2 }), target: this.target });
-    this.vsrc = new MediaStreamVideoTrackSource(vtrack, { codec: 'avc', bitrate: vbr, keyFrameInterval: 2, sizeChangeBehavior: 'contain', latencyMode: 'realtime' }, { frameRate: fps });
+    // Cuadros reales de la cámara con su tiempo real (sin rellenar repitiendo el último cuadro, que hacía que la imagen saltara)
+    this.vsrc = new MediaStreamVideoTrackSource(vtrack, { codec: 'avc', bitrate: vbr, keyFrameInterval: 2, sizeChangeBehavior: 'contain', latencyMode: 'realtime' });
     this.output.addVideoTrack(this.vsrc, { frameRate: fps });
     if (atrack) {
       this.asrc = new MediaStreamAudioTrackSource(atrack, { codec: 'aac', bitrate: 128000 });

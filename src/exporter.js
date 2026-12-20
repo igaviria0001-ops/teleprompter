@@ -1,5 +1,5 @@
 // Exportación: MP4 normal con duración correcta, compresión a un peso, partes, solo audio, compartir.
-import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, AudioSampleSink, EncodedPacketSink } from 'mediabunny';
+import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, AudioSampleSink, EncodedPacketSink, CanvasSink } from 'mediabunny';
 import { newFile, getFile, removeFile, canWritable } from './storage.js';
 import { ensureAac } from './recorder.js';
 
@@ -57,7 +57,7 @@ export async function finalizeTake(raw, finalName, { trim, onProgress, avShift =
   if (Math.abs(avShift) >= 0.01) Object.assign(opts.audio, { process: audioShiftProcess(avShift), forceTranscode: true });
   // Al empezar a grabar, el codificador del teléfono tarda en arrancar y se pierden cuadros: queda un hueco
   // y la imagen se ve congelada al inicio. Empiezo el video después de ese hueco.
-  const clean = await cleanStart(file).catch(() => 0);
+  const clean = await cleanStart(file, { freeze: true }).catch(() => 0);
   if (clean > 0) {
     const info = await probe(file);
     if (!trim) trim = { start: 0, end: info.duration };
@@ -196,8 +196,11 @@ export async function audioEnvelope(file, hop = 0.01) {
   return { hop, env, start: t0 };
 }
 
-// Primer instante desde el que la imagen avanza sin huecos (mira los primeros 6 s).
-export async function cleanStart(file) {
+// Primer instante desde el que la imagen avanza bien.
+// · Huecos: el codificador del teléfono tarda en arrancar y se pierden cuadros.
+// · Saltos: la cámara arranca a pocos cuadros por segundo y la imagen queda quieta y salta (se ve "cortado").
+// Solo mira los primeros segundos y nunca recorta más de 4 s.
+export async function cleanStart(file, { freeze = false } = {}) {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const vt = await input.getPrimaryVideoTrack();
   if (!vt) return 0;
@@ -206,14 +209,63 @@ export async function cleanStart(file) {
   for await (const p of sink.packets(undefined, undefined, { metadataOnly: true })) { ts.push(p.timestamp); if (p.timestamp > 6) break; }
   ts.sort((a, b) => a - b);
   const first = ts[0] ?? 0;
-  let start = 0;
-  for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25) start = ts[i];
-  return start > first ? start : 0;
+  let start = first;
+  for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25 && ts[i] - first < 4.5) start = ts[i];
+  if (freeze) {
+    // grabación con cuadros reales (sin repetir): al arrancar, la cámara da pocos cuadros por segundo
+    for (let i = Math.min(ts.length - 11, ts.findIndex((t) => t - first > 4.5) >>> 0); i >= 0; i--) {
+      if (ts[i] - first > 4.5) continue;
+      if ((ts[i + 10] - ts[i]) / 10 > 0.06) { start = Math.max(start, ts[i + 10]); break; }
+    }
+  }
+  if (freeze) {
+    try {
+      const cs = new CanvasSink(vt, { width: 48, height: Math.max(2, Math.round((48 * vt.displayHeight) / vt.displayWidth / 2) * 2), fit: 'fill', poolSize: 2 });
+      let prev = null; const dup = [], tt = [];
+      for await (const wc of cs.canvases(first, first + 5)) {
+        const ctx = wc.canvas.getContext('2d'); const d = ctx.getImageData(0, 0, wc.canvas.width, wc.canvas.height).data;
+        const g = new Float32Array(d.length / 4); for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+        if (prev) { let s2 = 0; for (let i = 0; i < g.length; i++) s2 += Math.abs(g[i] - prev[i]); s2 /= g.length; dup.push(s2 < 0.35 ? 1 : 0); tt.push(wc.timestamp); }
+        prev = g;
+      }
+      // la imagen va fluida desde el primer cuadro a partir del cual, en cada medio segundo, casi no hay cuadros repetidos
+      const win = 15; let lastFreezeEnd = null;
+      for (let i = dup.length - win; i >= 0; i--) {
+        let c = 0; for (let k = i; k < i + win; k++) c += dup[k];
+        if (c / win > 0.34) { lastFreezeEnd = tt[Math.min(tt.length - 1, i + win)]; break; }
+      }
+      if (lastFreezeEnd != null && lastFreezeEnd - first < 4.5) start = Math.max(start, lastFreezeEnd);
+    } catch (e) { /* si no se puede mirar, sigo solo con los huecos */ }
+  }
+  // nunca cortar tu voz: el inicio limpio queda antes de que empieces a hablar
+  try {
+    const on = await speechOnset(input, first + 6);
+    if (on != null) start = Math.min(start, Math.max(first, on - 0.15));
+  } catch (e) { /* sin audio: no hay voz que proteger */ }
+  return start > first + 0.02 ? start : 0;
+}
+
+// Cuándo empieza a sonar la voz (primer momento claramente por encima del ruido), en los primeros segundos.
+async function speechOnset(input, until) {
+  const at = await input.getPrimaryAudioTrack(); if (!at) return null;
+  const sink = new AudioSampleSink(at); const blocks = []; const hop = 0.05;
+  for await (const smp of sink.samples(undefined, until)) {
+    const n = smp.numberOfFrames, sr = smp.sampleRate; const buf = new Float32Array(n);
+    smp.copyTo(buf, { planeIndex: 0, format: 'f32-planar' });
+    for (let i = 0; i < n; i++) { const k = Math.floor((smp.timestamp + i / sr) / hop); if (k < 0) continue; blocks[k] = (blocks[k] || 0) + buf[i] * buf[i]; }
+    smp.close();
+  }
+  const rms = Array.from(blocks, (v) => Math.sqrt((v || 0) / (hop * 48000)));
+  if (!rms.length) return null;
+  const sorted = rms.slice().sort((a, b) => a - b); const noise = sorted[Math.floor(sorted.length * 0.2)] || 0.001;
+  const thr = Math.max(0.015, noise * 5);
+  for (let k = 0; k + 2 < rms.length; k++) if (rms[k] > thr && rms[k + 1] > thr * 0.7 && rms[k + 2] > thr * 0.7) return k * hop;
+  return null;
 }
 
 // Mueve el audio frente a la imagen (sin tocar la imagen) y crea un archivo nuevo.
-export async function shiftAudio(file, shift, outName, onProgress) {
-  const cs = await cleanStart(file).catch(() => 0);
+export async function shiftAudio(file, shift, outName, onProgress, { fixStart = false } = {}) {
+  const cs = await cleanStart(file, { freeze: fixStart }).catch(() => 0);
   const out = await run(file, outName, { ...(cs > 0 ? { trim: { start: cs } } : {}), video: { codec: 'avc' }, audio: { codec: 'aac', bitrate: 128000, process: audioShiftProcess(shift), forceTranscode: true } }, onProgress);
   return { file: out, info: await probe(out) };
 }

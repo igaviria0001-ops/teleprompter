@@ -5,21 +5,67 @@ import { ensureAac } from './recorder.js';
 import { cleanStart } from './exporter.js';
 
 const GOOGLE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
-let lmP = null;
-
-export async function loadLandmarker(onStatus = () => {}) {
-  if (lmP) return lmP;
-  lmP = (async () => {
+const lmCache = {};
+// delegate: 'GPU' (rápido) o 'CPU' (más lento pero funciona en todos los equipos)
+export async function loadLandmarker(onStatus = () => {}, delegate = 'GPU') {
+  if (typeof onStatus === 'string') { delegate = onStatus; onStatus = () => {}; }
+  if (lmCache[delegate]) return lmCache[delegate];
+  lmCache[delegate] = (async () => {
     onStatus('Cargando el detector de rostro…');
     const { FaceLandmarker, FilesetResolver } = await import('@mediapipe/tasks-vision');
     const fileset = await FilesetResolver.forVisionTasks(new URL('mediapipe/', location.href).href);
     let modelAssetPath = 'models/face_landmarker.task';
     try { const r = await fetch(modelAssetPath, { method: 'HEAD' }); if (!r.ok) modelAssetPath = GOOGLE_MODEL; } catch { modelAssetPath = GOOGLE_MODEL; }
-    const opts = (delegate) => ({ baseOptions: { modelAssetPath, delegate }, runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: false, minFaceDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+    const opts = (d) => ({ baseOptions: { modelAssetPath, delegate: d }, runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: false, minFaceDetectionConfidence: 0.4, minTrackingConfidence: 0.4 });
+    if (delegate === 'CPU') return FaceLandmarker.createFromOptions(fileset, opts('CPU'));
     try { return await FaceLandmarker.createFromOptions(fileset, opts('GPU')); }
     catch (e) { console.warn('GPU no disponible, uso CPU', e); return FaceLandmarker.createFromOptions(fileset, opts('CPU')); }
   })();
-  try { return await lmP; } catch (e) { lmP = null; throw e; }
+  try { return await lmCache[delegate]; } catch (e) { delete lmCache[delegate]; throw e; }
+}
+// marca de tiempo siempre creciente por detector (MediaPipe la exige en modo video)
+const tsState = new WeakMap();
+function nextTs(lm, t) { const last = tsState.get(lm) ?? -1; const ts = Math.max(last + 1, Math.round(t * 1000)); tsState.set(lm, ts); return ts; }
+
+// Busca la cara cuadro por cuadro con el método que funcione en este equipo.
+// En algunos celulares el detector con GPU no lee bien los cuadros del video y no encuentra nada:
+// entonces pruebo pasándole la imagen como píxeles y, si tampoco, con el procesador (CPU).
+export async function detectFrames(file, { longSide = 720, maxSec = Infinity, onProgress = () => {} } = {}) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack();
+  const dur = await input.computeDuration();
+  const W = track.displayWidth, H = track.displayHeight;
+  const sc = Math.min(1, longSide / Math.max(W, H));
+  const aw = Math.max(2, Math.round((W * sc) / 2) * 2), ah = Math.max(2, Math.round((H * sc) / 2) * 2);
+  const end = Math.min(dur, maxSec);
+  const modes = [{ d: 'GPU', px: false }, { d: 'GPU', px: false, fresh: true }, { d: 'GPU', px: true, fresh: true }, { d: 'CPU', px: false }];
+  for (let mi = 0; mi < modes.length; mi++) {
+    const mode = modes[mi];
+    if (mode.fresh) { try { (await lmCache.GPU)?.close?.(); } catch (e) { /* nada */ } delete lmCache.GPU; } // detector nuevo, por si el anterior quedó trabado
+    let lm; try { lm = await loadLandmarker(mode.d); } catch (e) { continue; }
+    const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
+    const frames = []; let found = 0, tried = 0, retry = false;
+    for await (const wc of sink.canvases(undefined, end)) {
+      let m = null;
+      try {
+        let src = wc.canvas;
+        if (mode.px) src = wc.canvas.getContext('2d').getImageData(0, 0, aw, ah);
+        let r;
+        try { r = lm.detectForVideo(src, nextTs(lm, wc.timestamp)); }
+        catch (e) { // la marca de tiempo quedó por detrás de un uso anterior del detector: la adelanto y reintento
+          tsState.set(lm, Math.max(tsState.get(lm) ?? 0, Date.now())); r = lm.detectForVideo(src, nextTs(lm, 0)); }
+        m = measure(r, aw, ah);
+      } catch (e) { m = null; }
+      frames.push({ t: wc.timestamp, m }); tried++; if (m) found++;
+      onProgress(Math.min(0.99, wc.timestamp / (end || 1)));
+      // a los 45 cuadros sin una sola cara, este método no sirve en este equipo
+      if (tried === 45 && found === 0 && mi < modes.length - 1) { retry = true; break; }
+    }
+    if (retry) continue;
+    if (found / Math.max(1, tried) < 0.3 && mi < modes.length - 1) continue;
+    return { frames, W, H, aw, ah, duration: dur, method: mode.d + (mode.px ? '-px' : '') };
+  }
+  throw new Error('No pude encontrar tu cara en el video. Revisa que se vea de frente y con luz.');
 }
 
 // Índices de MediaPipe Face Mesh (478 puntos, con iris).
@@ -70,7 +116,7 @@ export class LiveCalibrator {
         if (t - this.lastT > 50) {
           this.lastT = t;
           try {
-            const r = this.lm.detectForVideo(this.video, Math.round(t));
+            const r = this.lm.detectForVideo(this.video, nextTs(this.lm, t / 1000));
             const m = measure(r, this.video.videoWidth, this.video.videoHeight);
             if (m && Math.max(m.eyes[0].blink, m.eyes[1].blink) < 0.35) {
               this.samples[this.phase].push({ g: gazeOf(m), head: m.head });
@@ -107,26 +153,9 @@ export class LiveCalibrator {
 }
 
 // ---------- Análisis del video ----------
+export async function __lmForTest() { return loadLandmarker(); }
 export async function analyzeVideo(file, onProgress = () => {}) {
-  const lm = await loadLandmarker();
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-  const track = await input.getPrimaryVideoTrack();
-  const dur = await input.computeDuration();
-  const W = track.displayWidth, H = track.displayHeight;
-  // Tamaño de análisis: el lado largo a 720 px como máximo, en números pares, sin deformar.
-  const sc = Math.min(1, 720 / Math.max(W, H));
-  const aw = Math.max(2, Math.round((W * sc) / 2) * 2), ah = Math.max(2, Math.round((H * sc) / 2) * 2);
-  const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
-  const frames = [];
-  let lastTs = -1;
-  for await (const wc of sink.canvases()) {
-    let ts = Math.round(wc.timestamp * 1000); if (ts <= lastTs) ts = lastTs + 1; lastTs = ts;
-    let m = null;
-    try { m = measure(lm.detectForVideo(wc.canvas, ts), aw, ah); } catch (e) { m = null; }
-    frames.push({ t: wc.timestamp, m });
-    onProgress(Math.min(0.99, wc.timestamp / (dur || 1)));
-  }
-  return { frames, W, H, aw, ah, duration: dur };
+  return detectFrames(file, { longSide: 720, onProgress });
 }
 
 // Filtro de fase cero (adelante y atrás): quita el temblor sin retraso.
@@ -184,15 +213,17 @@ export function planCorrection(an, opts) {
     const rate = dt / (want < w ? 0.06 : 0.2); w += Math.max(-rate, Math.min(rate, want - w)); // se apaga rápido (parpadeo), vuelve suave
     if (!valid[i]) { out[i] = null; continue; }
     // objetivo: la cámara + una fracción de la lectura lenta + micromovimientos reales atenuados
-    const tx = camC.x + k * (lx[i] - textC.x) + 0.35 * (gx[i] - sx[i]);
-    const ty = camC.y + k * (ly[i] - textC.y) + 0.35 * (gy[i] - sy[i]);
+    // los saltitos de lectura son justo lo que delata que lees: solo dejo una pizca, según la naturalidad elegida
+    const mic = 0.5 * k;
+    const tx = camC.x + k * (lx[i] - textC.x) + mic * (gx[i] - sx[i]);
+    const ty = camC.y + k * (ly[i] - textC.y) + mic * (gy[i] - sy[i]);
     let dx = (tx - gx[i]) * S * w, dy = (ty - gy[i]) * S * w;
     const m = F[i].m;
     const irisR = (m.eyes[0].irisR + m.eyes[1].irisR) / 2;
     const lim = irisR * 0.85; const mag = Math.hypot(dx, dy);
     if (mag > lim) { dx *= lim / mag; dy *= lim / mag; }
-    const cl = (v) => Math.max(-0.02, Math.min(0.02, v));
-    out[i] = { t: F[i].t, dx, dy, w, hd: opts.hd ? 1 : 0, mx: cl(0.5 * (gx[i] - sx[i])), my: cl(0.5 * (gy[i] - sy[i])) };
+    const cl = (v) => Math.max(-0.01, Math.min(0.01, v));
+    out[i] = { t: F[i].t, dx, dy, w, hd: opts.hd ? 1 : 0, mx: cl(mic * (gx[i] - sx[i])), my: cl(mic * (gy[i] - sy[i])) };
   }
   return { plan: out, camC, textC, coverage: valid.filter(Boolean).length / Math.max(1, n) };
 }
@@ -274,8 +305,8 @@ void main(){
           sT += texture2D(tex, fromEye(rq, eA[k], W) / res).rgb;
           sD += texture2D(don, fromEye(rq, dA[k], WD) / dres).rgb;
         }
-        vec3 gc = clamp((sT + 0.02) / (sD + 0.02), 0.55, 1.8);
-        float gl = clamp((dot(sT, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(sD, vec3(0.299, 0.587, 0.114)) + 0.02), 0.55, 1.8);
+        vec3 gc = clamp((sT + 0.02) / (sD + 0.02), 0.7, 1.45);
+        float gl = clamp((dot(sT, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(sD, vec3(0.299, 0.587, 0.114)) + 0.02), 0.6, 1.6);
         vec3 gain = mix(vec3(gl), gc, 0.45);
         hdc += texture2D(don, dp / dres).rgb * gain * mH; hdw += mH;
       }
@@ -325,7 +356,12 @@ export class GazeRenderer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     const A = new Float32Array(8), B = new Float32Array(8), C = new Float32Array(8), DA = new Float32Array(8), DB = new Float32Array(8), DC = new Float32Array(8);
     if (m && step && step.w > 0.001) {
-      const hd = this.donor && step.hd ? step.hd : 0;
+      let hd = this.donor && step.hd ? step.hd : 0;
+      // si la cabeza está en otra postura que la de la referencia, uso menos la referencia (y más el modo iris)
+      if (hd && this.donor.m.head && m.head) {
+        const dh = Math.max(Math.abs(m.head.x - this.donor.m.head.x), Math.abs(m.head.y - this.donor.m.head.y));
+        hd *= Math.max(0, Math.min(1, (0.14 - dh) / 0.07));
+      }
       m.eyes.forEach((e, k) => {
         A.set([e.cx * scale, e.cy * scale, e.ax, e.ay], k * 4);
         B.set([e.width * scale, e.up, e.down, e.irisR], k * 4);
@@ -371,9 +407,19 @@ export async function donorFromStore(s) {
 // Busca dentro del mismo video el cuadro donde mejor miras a la cámara (si existe).
 export async function pickDonorFromVideo(file, an, planRes, { requireUp = true } = {}) {
   const F = an.frames; const cam = planRes.camC, text = planRes.textC;
+  const valid = F.filter((f) => f.m);
+  const medOf = (fn) => { const v = valid.map(fn).sort((a, b) => a - b); return v[Math.floor(v.length / 2)] ?? 0; };
+  const hx0 = medOf((f) => f.m.head.x), hy0 = medOf((f) => f.m.head.y), sz0 = medOf((f) => f.m.eyes[0].width + f.m.eyes[1].width);
+  const cy0 = medOf((f) => f.m.eyes[0].cy);
+  const tEnd = F.length ? F[F.length - 1].t : 0;
   let best = null;
   for (const f of F) {
     if (!f.m) continue;
+    // misma postura y distancia que el resto del video (no un momento en que movías el teléfono)
+    if (f.t < F[0].t + 1 || f.t > tEnd - 1) continue;
+    if (Math.abs(f.m.head.x - hx0) > 0.06 || Math.abs(f.m.head.y - hy0) > 0.06) continue;
+    const sz = f.m.eyes[0].width + f.m.eyes[1].width; if (Math.abs(sz / sz0 - 1) > 0.12) continue;
+    if (Math.abs(f.m.eyes[0].cy - cy0) > sz0 * 0.6) continue;
     const g = gazeOf(f.m);
     if (Math.max(f.m.eyes[0].blink, f.m.eyes[1].blink) > 0.25) continue;
     // tiene que mirar claramente más arriba que la lectura (hacia el lente)
@@ -406,7 +452,7 @@ export async function captureReference(video, { seconds = 3, onTick = () => {} }
     await new Promise((r) => requestAnimationFrame(r));
     const t = performance.now(); if (t - last < 120 || video.readyState < 2) continue; last = t;
     onTick((t - t0) / (seconds * 1000));
-    let m = null; try { m = measure(lm.detectForVideo(video, Math.round(t)), video.videoWidth, video.videoHeight); } catch (e) { m = null; }
+    let m = null; try { m = measure(lm.detectForVideo(video, nextTs(lm, t / 1000)), video.videoWidth, video.videoHeight); } catch (e) { m = null; }
     if (!m || Math.max(m.eyes[0].blink, m.eyes[1].blink) > 0.3) continue;
     const bmp = await createImageBitmap(video);
     cands.push({ image: bmp, m });
@@ -421,7 +467,7 @@ export async function captureReference(video, { seconds = 3, onTick = () => {} }
 }
 
 // Crea el video corregido (audio copiado tal cual).
-export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}, { donor = null, avShift = 0 } = {}) {
+export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}, { donor = null, avShift = 0, fixStart = false } = {}) {
   await ensureAac();
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const vt = await input.getPrimaryVideoTrack();
@@ -436,14 +482,14 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
   if (opfs) { const h = await newFile(outName); target = new StreamTarget(await h.createWritable(), { chunked: true, chunkSize: 4 * 1024 * 1024 }); } else target = new BufferTarget();
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: opfs ? 'reserve' : 'in-memory' }), target });
   // si el video empieza con la imagen congelada (cuadros perdidos al arrancar), empiezo después
-  const cs = await cleanStart(file).catch(() => 0);
+  const cs = await cleanStart(file, { freeze: fixStart }).catch(() => 0);
   // la conversión entrega los cuadros en el tiempo del archivo nuevo: este es el inicio en el tiempo original
   const t0 = cs > 0 ? cs : Math.max(0, await input.getFirstTimestamp().catch(() => 0));
   const conv = await Conversion.init({
     input, output, showWarnings: false,
     ...(cs > 0 ? { trim: { start: cs } } : {}),
     video: {
-      codec: 'avc', bitrate: Math.round(Math.min(10e6, Math.max(3e6, (file.size * 8) / an.duration * 1.05))), forceTranscode: true,
+      codec: 'avc', bitrate: Math.round(Math.min(10e6, Math.max(3e6, (file.size * 8) / ((an.duration || await input.computeDuration()) || 30) * 1.05))), forceTranscode: true,
       process: (sample) => {
         const i = find(sample.timestamp + t0);
         const frame = sample.toVideoFrame();

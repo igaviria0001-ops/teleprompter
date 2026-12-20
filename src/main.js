@@ -4,14 +4,14 @@ import { mapFromRun } from './align.js';
 import { Prompter } from './prompter.js';
 import { MicGraph } from './audio.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
-import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio } from './exporter.js';
+import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio, cleanStart } from './exporter.js';
 import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
 import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
 import { measureSync, lagFromSeries } from './sync.js';
-import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, donorToStore, donorFromStore, captureReference } from './gaze.js';
+import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, __lmForTest, donorToStore, donorFromStore, captureReference } from './gaze.js';
 
 const app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -949,7 +949,7 @@ async function viewReview(id) {
     const ms = Math.round(-r.shift * 1000);
     if (Math.abs(r.shift) < 0.03) { learnShift(0); throw new Error('Está bien sincronizado: la diferencia es de ' + Math.abs(ms) + ' ms, no se nota.'); }
     t(`Tu voz iba ${Math.abs(ms)} ms ${ms > 0 ? 'tarde' : 'adelantada'}. La pongo en su sitio.`);
-    const { file: f2 } = await shiftAudio(file, r.shift, await uniqueName(`${baseName} (sincronizado).mp4`), (x) => p(0.6 + x * 0.4));
+    const { file: f2 } = await shiftAudio(file, r.shift, await uniqueName(`${baseName} (sincronizado).mp4`), (x) => p(0.6 + x * 0.4), { fixStart: true });
     learnShift(r.shift);
     const t2 = await saveDerived(f2, { avShift: (take.avShift || 0) + r.shift });
     setTimeout(() => { go('#/toma/' + t2.id); toast(`Listo: moví la voz ${Math.abs(ms)} ms`, 4000); }, 50);
@@ -999,7 +999,7 @@ async function viewReview(id) {
       if (r && r.confidence >= 0.45) { const sh = -(r.lag - 0.04); if (Math.abs(sh) >= 0.03) { avShift = sh; notes.push(`También puse la voz en su sitio (iba ${Math.abs(Math.round(sh * 1000))} ms ${sh < 0 ? 'tarde' : 'adelantada'}).`); learnShift(sh); } }
     }
     t(d ? 'Paso 2 de 2: pongo tus ojos mirando al lente y armo el video nuevo.' : 'Paso 2 de 2: muevo el iris y armo el video nuevo.');
-    const outFile = await renderCorrected(file, analysis, planRes, await uniqueName(`${baseName} (mirada corregida).mp4`), (x) => p(0.45 + x * 0.55), { donor: d, avShift });
+    const outFile = await renderCorrected(file, analysis, planRes, await uniqueName(`${baseName} (mirada corregida).mp4`), (x) => p(0.45 + x * 0.55), { donor: d, avShift, fixStart: true });
     const t2 = await saveDerived(outFile, { corrected: take.id, avShift: (take.avShift || 0) + avShift });
     if (notes.length) sessionStorage.setItem('gazeNote-' + t2.id, notes.join(' '));
     setTimeout(() => go('#/toma/' + t2.id), 50);
@@ -1113,5 +1113,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();

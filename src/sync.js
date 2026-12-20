@@ -1,7 +1,6 @@
 // Sincronía voz–boca: mide cuánto va la voz por delante o por detrás de los labios.
 // Usa el detector de rostro (apertura de los labios en cada cuadro) y la energía del audio.
-import { Input, BlobSource, ALL_FORMATS, CanvasSink } from 'mediabunny';
-import { loadLandmarker, measure } from './gaze.js';
+import { detectFrames } from './gaze.js';
 import { audioEnvelope } from './exporter.js';
 
 // Desfase natural: los labios se abren un poco antes de que suene la voz.
@@ -56,19 +55,8 @@ export function lagFromSeries(mouth, env, hop = 0.01) {
 export async function measureSync(file, { maxSec = 45, frames = null, onProgress = () => {} } = {}) {
   let mouth = frames ? frames.map((f) => ({ t: f.t, gap: f.m && f.m.mouth ? f.m.mouth.gap : null })) : null;
   if (!mouth) {
-    const lm = await loadLandmarker();
-    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-    const vt = await input.getPrimaryVideoTrack();
-    const W = vt.displayWidth, H = vt.displayHeight; const sc = Math.min(1, 480 / Math.max(W, H));
-    const aw = Math.max(2, Math.round((W * sc) / 2) * 2), ah = Math.max(2, Math.round((H * sc) / 2) * 2);
-    const sink = new CanvasSink(vt, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
-    mouth = []; let last = -1;
-    for await (const wc of sink.canvases(0, maxSec)) {
-      let ts = Math.round(wc.timestamp * 1000); if (ts <= last) ts = last + 1; last = ts;
-      let m = null; try { m = measure(lm.detectForVideo(wc.canvas, ts), aw, ah); } catch (e) { m = null; }
-      mouth.push({ t: wc.timestamp, gap: m ? m.mouth.gap : null });
-      onProgress(Math.min(0.95, wc.timestamp / maxSec));
-    }
+    const an = await detectFrames(file, { longSide: 480, maxSec, onProgress: (x) => onProgress(x * 0.95) });
+    mouth = an.frames.map((f) => ({ t: f.t, gap: f.m ? f.m.mouth.gap : null }));
   }
   const ae = await audioEnvelope(file);
   const r = lagFromSeries(mouth, ae && ae.env, ae ? ae.hop : 0.01);
