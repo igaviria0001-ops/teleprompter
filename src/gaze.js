@@ -99,8 +99,10 @@ export async function analyzeVideo(file, onProgress = () => {}) {
   const track = await input.getPrimaryVideoTrack();
   const dur = await input.computeDuration();
   const W = track.displayWidth, H = track.displayHeight;
-  const aw = 640, ah = Math.round((640 * H) / W);
-  const sink = new CanvasSink(track, { width: aw, height: ah, poolSize: 2 });
+  // Tamaño de análisis: el lado largo a 720 px como máximo, en números pares, sin deformar.
+  const sc = Math.min(1, 720 / Math.max(W, H));
+  const aw = Math.max(2, Math.round((W * sc) / 2) * 2), ah = Math.max(2, Math.round((H * sc) / 2) * 2);
+  const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
   const frames = [];
   let lastTs = -1;
   for await (const wc of sink.canvases()) {

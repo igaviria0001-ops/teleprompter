@@ -974,5 +974,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();
