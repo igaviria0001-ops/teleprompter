@@ -9,7 +9,7 @@ import { idb, uid, getFile, removeFile, persist, storageEstimate } from './stora
 import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
-import { states as permStates, request as permRequest, guideSteps, watch as permWatch } from './perms.js';
+import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
 import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer } from './gaze.js';
 
 const app = document.getElementById('app');
@@ -155,8 +155,42 @@ async function viewWelcome() {
   $('#allow').onclick = async () => {
     const r = await permRequest();
     if (r.ok) { toast('¡Listo! Cámara y micrófono activados'); return done(); }
-    await idb.put('kv', true, 'welcomed'); go('#/permisos');
+    lastPermFail = r; await idb.put('kv', true, 'welcomed'); go('#/permisos');
   };
+}
+
+let lastPermFail = null;
+const KIND_NAME = { camera: 'la cámara', microphone: 'el micrófono', both: 'la cámara o el micrófono' };
+const stepsList = (g) => `<ol class="steps">${g.steps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>`;
+// Explica por qué falló el último intento y qué hacer, según el error exacto.
+function failCard(r, ps) {
+  if (!r || !r.failed || !r.failed.length) return '';
+  const f = r.failed[0];
+  const who = KIND_NAME[f.kind] || KIND_NAME.both;
+  const retry = `<button class="btn primary" id="retry" style="width:100%;margin-top:10px">Probar de nuevo</button>`;
+  if (f.error === 'NotAllowedError' && (ps[f.kind] === 'denied')) return ''; // lo cubre la guía de bloqueados
+  let body;
+  if (f.error === 'NotAllowedError' && f.silent) {
+    const g = systemSteps(f.kind), site = guideSteps();
+    body = `<h2><span class="ic">${ICON.shield}</span>El navegador no te preguntó</h2>
+      <p class="small muted" style="margin-top:0">${esc(g.title)}. Por eso el aviso no aparece: hay que activarlo en el teléfono.</p>
+      ${stepsList(g)}<p class="small muted">${g.alt}</p>${retry}
+      <details class="small muted" style="margin-top:12px"><summary>¿Sigue sin funcionar?</summary>
+        <p>Si cerraste el aviso varias veces, el navegador deja de preguntar por un tiempo. Restablece los permisos de la página (${esc(site.title.replace(/^En /, 'en '))}):</p>${stepsList(site)}<p>${site.alt}</p></details>`;
+  } else if (f.error === 'NotAllowedError') {
+    body = `<h2><span class="ic">${ICON.shield}</span>No elegiste Permitir</h2>
+      <p class="small muted" style="margin-top:0">El aviso se cerró sin permitir ${who}. Vuelve a intentarlo y, cuando salga el aviso, toca <b style="color:var(--ink)">Permitir</b>.</p>${retry}`;
+  } else if (f.error === 'NotReadableError' || f.error === 'AbortError') {
+    body = `<h2><span class="ic">${ICON.mic}</span>Otra app está usando ${who}</h2>
+      <p class="small muted" style="margin-top:0">Cierra llamadas, notas de voz de WhatsApp, la grabadora u otra app de cámara, y toca Probar de nuevo. Si no se arregla, reinicia el teléfono.</p>${retry}`;
+  } else if (f.error === 'NotFoundError' || f.error === 'OverconstrainedError') {
+    body = `<h2><span class="ic">${ICON.mic}</span>No encontré ${who}</h2>
+      <p class="small muted" style="margin-top:0">Revisa que esté conectado y encendido (si es por cable o Bluetooth) y toca Probar de nuevo.</p>${retry}`;
+  } else {
+    body = `<h2><span class="ic">${ICON.shield}</span>No pude abrir ${who}</h2>
+      <p class="small muted" style="margin-top:0">El navegador respondió: ${esc(f.error)}. Cierra la app del todo, ábrela otra vez y toca Probar de nuevo.</p>${retry}`;
+  }
+  return `<div class="card fail" style="margin-top:14px">${body}</div>`;
 }
 
 const PERM_LABEL = { granted: ['Permitido', 'ok'], prompt: ['Sin decidir', 'warn'], denied: ['Bloqueado', 'bad'], unknown: ['Sin revisar', ''] };
@@ -176,7 +210,8 @@ async function viewPerms() {
         ${row('microphone', ICON.mic, 'Micrófono', 'Para el sonido y para seguir tu voz.')}
       </div>
       ${allOk ? `<div class="check" style="margin-top:14px">✓ Todo listo: puedes grabar.</div>` : ''}
-      ${!anyDenied && !allOk ? `<button class="btn primary big" id="ask" style="width:100%;margin-top:14px">${ICON.shield} Permitir cámara y micrófono</button><p class="small muted">El navegador te preguntará: elige <b style="color:var(--ink)">Permitir</b>.</p>` : ''}
+      ${!allOk ? failCard(lastPermFail, ps) : ''}
+      ${!anyDenied && !allOk && !lastPermFail ? `<button class="btn primary big" id="ask" style="width:100%;margin-top:14px">${ICON.shield} Permitir cámara y micrófono</button><p class="small muted">El navegador te preguntará: elige <b style="color:var(--ink)">Permitir</b>.</p>` : ''}
       ${anyDenied ? `<div class="card" style="margin-top:14px"><h2><span class="ic">${ICON.shield}</span>Cómo activarlos</h2>
         <p class="small muted" style="margin-top:0">Los bloqueaste antes, así que el navegador ya no vuelve a preguntar. Pasos ${esc(g.title.replace(/^En /, 'en '))}:</p>
         <ol class="steps">${g.steps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>
@@ -188,8 +223,10 @@ async function viewPerms() {
         <button class="btn" id="tryBtn">Probar ahora</button></div>
     </div>`;
     $('#back').onclick = () => history.length > 1 ? history.back() : go('#/');
-    const ask = $('#ask'); if (ask) ask.onclick = async () => { const r = await permRequest(); toast(r.ok ? '¡Listo! Permisos activados' : 'No se activaron'); render(); };
-    const rc = $('#recheck'); if (rc) rc.onclick = async () => { const r = await permRequest(); if (r.ok) { toast('¡Perfecto! Ya funcionan'); render(); } else toast('Todavía están bloqueados. Revisa los pasos y vuelve a intentar', 4000); };
+    const tryAsk = async () => { const r = await permRequest(); lastPermFail = r.ok ? null : r; if (r.ok) toast('¡Listo! Permisos activados'); await render(); if (!r.ok) document.querySelector('.card.fail, #recheck')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+    const ask = $('#ask'); if (ask) ask.onclick = tryAsk;
+    const rt = $('#retry'); if (rt) rt.onclick = tryAsk;
+    const rc = $('#recheck'); if (rc) rc.onclick = async () => { const r = await permRequest(); lastPermFail = r.ok ? null : r; if (r.ok) { toast('¡Perfecto! Ya funcionan'); render(); } else toast('Todavía están bloqueados. Revisa los pasos y vuelve a intentar', 4000); };
     $('#tryBtn').onclick = startTest;
   };
   async function startTest() {
@@ -216,10 +253,12 @@ function permissionOverlay(onRetry) {
   el.innerHTML = `<div class="box" style="text-align:left"><h3 style="text-align:center">Falta un permiso</h3>
     <p style="text-align:center">El navegador tiene bloqueada la cámara o el micrófono. Pasos ${esc(g.title.replace(/^En /, 'en '))}:</p>
     <ol class="steps">${g.steps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>
-    <div class="row" style="margin-top:10px"><button class="btn" id="po-close">Cerrar</button><button class="btn primary grow" id="po-retry">Ya los activé</button></div></div>`;
+    <div class="row" style="margin-top:10px"><button class="btn" id="po-close">Cerrar</button><button class="btn primary grow" id="po-retry">Ya los activé</button></div>
+    <button class="btn ghost" id="po-diag" style="width:100%;margin-top:8px">No me deja: ver qué pasa</button></div>`;
   document.body.appendChild(el);
   el.querySelector('#po-close').onclick = () => el.remove();
   el.querySelector('#po-retry').onclick = async () => { el.remove(); onRetry && onRetry(); };
+  el.querySelector('#po-diag').onclick = async () => { el.remove(); const r = await permRequest(); lastPermFail = r.ok ? null : r; if (r.ok) { toast('¡Listo! Ya funcionan'); onRetry && onRetry(); } else go('#/permisos'); };
 }
 
 // ---------------- instalar ----------------
