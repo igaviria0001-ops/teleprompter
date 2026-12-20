@@ -1107,7 +1107,16 @@ async function viewReview(id) {
       if (r && r.confidence >= 0.45) { const sh = -(r.lag - 0.04); if (Math.abs(sh) >= 0.03) { avShift = sh; notes.push(`También puse la voz en su sitio (iba ${Math.abs(Math.round(sh * 1000))} ms ${sh < 0 ? 'tarde' : 'adelantada'}).`); learnShift(sh); } }
     }
     t(d ? 'Paso 2 de 2: pongo tus ojos mirando al lente y armo el video nuevo.' : 'Paso 2 de 2: muevo el iris y armo el video nuevo.');
-    const outFile = await renderCorrected(file, analysis, planRes, await uniqueName(`${baseName} (mirada corregida).mp4`), (x) => p(0.45 + x * 0.55), { donor: d, avShift, fixStart: true });
+    const outName = await uniqueName(`${baseName} (mirada corregida).mp4`);
+    let outFile;
+    try { outFile = await renderCorrected(file, analysis, planRes, outName, (x) => p(0.45 + x * 0.55), { donor: d, avShift, fixStart: true }); }
+    catch (e) {
+      if (isCancelled(e)) throw e;
+      // el codificador del teléfono se detuvo (suele pasar al salir de la app): vuelvo a armarlo por software
+      console.warn('render falló, repito por software', e);
+      t('El teléfono detuvo el video a medias; lo vuelvo a armar de otra forma (tarda un poco más).');
+      outFile = await renderCorrected(file, analysis, planRes, outName, (x) => p(0.45 + x * 0.55), { donor: d, avShift, fixStart: true, soft: true });
+    }
     const t2 = await saveDerived(outFile, { corrected: take.id, avShift: (take.avShift || 0) + avShift });
     if (notes.length) sessionStorage.setItem('gazeNote-' + t2.id, notes.join(' '));
     setTimeout(() => go('#/toma/' + t2.id), 50);

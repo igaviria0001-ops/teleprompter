@@ -1,6 +1,6 @@
 // Corrección de mirada: MediaPipe ubica iris y párpados; WebGL mueve solo el iris (y un poco el párpado) hacia la cámara.
-import { onCancel, checkCancel } from './cancel.js';
-import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, CanvasSink } from 'mediabunny';
+import { onCancel, checkCancel, isCancelled } from './cancel.js';
+import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, CanvasSink, VideoSample, VideoSampleSource, AudioSampleSource, AudioSampleSink, EncodedAudioPacketSource, EncodedPacketSink } from 'mediabunny';
 import { newFile, getFile, canWritable, removeFile } from './storage.js';
 import { ensureAac } from './recorder.js';
 import { cleanStart } from './exporter.js';
@@ -44,10 +44,15 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
     const mode = modes[mi];
     if (mode.fresh) { try { (await lmCache.GPU)?.close?.(); } catch (e) { /* nada */ } delete lmCache.GPU; } // detector nuevo, por si el anterior quedó trabado
     let lm; try { lm = await loadLandmarker(mode.d); } catch (e) { continue; }
-    const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
     const frames = []; let found = 0, tried = 0, retry = false;
-    for await (const wc of sink.canvases(undefined, end)) {
+    let lastT = -Infinity, fails = 0, decHw = 'no-preference';
+    for (;;) {
+    const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2, decoderOptions: { hardwareAcceleration: decHw } });
+    try {
+    for await (const wc of sink.canvases(Number.isFinite(lastT) ? lastT : undefined, end)) {
       checkCancel();
+      if (wc.timestamp <= lastT + 1e-4) continue;
+      lastT = wc.timestamp;
       let m = null;
       try {
         let src = wc.canvas;
@@ -62,6 +67,16 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
       onProgress(Math.min(0.99, wc.timestamp / (end || 1)));
       // a los 45 cuadros sin una sola cara, este método no sirve en este equipo
       if (tried === 45 && found === 0 && mi < modes.length - 1) { retry = true; break; }
+    }
+    break;
+    } catch (e) {
+      // se cayó el decodificador (pasa al salir de la app): sigo desde el último cuadro, por software si hace falta
+      if (isCancelled(e)) throw e;
+      fails++; if (fails > 8) throw e;
+      console.warn('decodificador caído, reanudo', e);
+      if (fails >= 2 || document.visibilityState === 'hidden') decHw = 'prefer-software';
+      await new Promise((r) => setTimeout(r, 250 * fails));
+    }
     }
     if (retry) continue;
     if (found / Math.max(1, tried) < 0.3 && mi < modes.length - 1) continue;
@@ -469,10 +484,16 @@ export async function captureReference(video, { seconds = 3, onTick = () => {} }
 }
 
 // Crea el video corregido (audio copiado tal cual).
-export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}, { donor = null, avShift = 0, fixStart = false } = {}) {
+// El decodificador del teléfono a veces se cae (sobre todo si sales de la app): se reanuda desde el último cuadro
+// listo, con el decodificador por software si hace falta. Si el que se cae es el codificador, se empieza de nuevo
+// con el codificador por software (soft: true).
+export class EncoderFailed extends Error { constructor(e) { super((e && e.message) || 'El codificador de video se detuvo'); this.name = 'EncoderFailed'; this.cause = e; } }
+
+export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}, { donor = null, avShift = 0, fixStart = false, soft = false } = {}) {
   await ensureAac();
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const vt = await input.getPrimaryVideoTrack();
+  const at = await input.getPrimaryAudioTrack();
   const W = vt.displayWidth, H = vt.displayHeight;
   const R = new GazeRenderer(W, H);
   if (donor) R.setDonor(donor);
@@ -480,34 +501,78 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
   const F = an.frames, plan = planRes.plan;
   let idx = 0;
   const find = (t) => { while (idx < F.length - 1 && Math.abs(F[idx + 1].t - t) <= Math.abs(F[idx].t - t)) idx++; while (idx > 0 && Math.abs(F[idx - 1].t - t) < Math.abs(F[idx].t - t)) idx--; return idx; };
-  let target, opfs = await canWritable();
-  if (opfs) { const h = await newFile(outName); target = new StreamTarget(await h.createWritable(), { chunked: true, chunkSize: 4 * 1024 * 1024 }); } else target = new BufferTarget();
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: opfs ? 'reserve' : 'in-memory' }), target });
+  const dur = an.duration || await input.computeDuration();
   // si el video empieza con la imagen congelada (cuadros perdidos al arrancar), empiezo después
   const cs = await cleanStart(file, { freeze: fixStart }).catch(() => 0);
-  // la conversión entrega los cuadros en el tiempo del archivo nuevo: este es el inicio en el tiempo original
   const t0 = cs > 0 ? cs : Math.max(0, await input.getFirstTimestamp().catch(() => 0));
-  const conv = await Conversion.init({
-    input, output, showWarnings: false,
-    ...(cs > 0 ? { trim: { start: cs } } : {}),
-    video: {
-      codec: 'avc', bitrate: Math.round(Math.min(10e6, Math.max(3e6, (file.size * 8) / ((an.duration || await input.computeDuration()) || 30) * 1.05))), forceTranscode: true,
-      process: (sample) => {
-        const i = find(sample.timestamp + t0);
-        const frame = sample.toVideoFrame();
-        const c = R.render(frame, F[i].m, plan[i], scale);
-        frame.close();
-        return c;
-      },
-      processedWidth: W, processedHeight: H,
-    },
-    audio: Math.abs(avShift) >= 0.01 ? { codec: 'aac', bitrate: 128000, forceTranscode: true, process: (smp) => { const t = smp.timestamp + avShift; if (t < 0) { smp.close(); return null; } smp.setTimestamp(t); return smp; } } : { codec: 'aac' },
-  });
-  conv.onProgress = (p) => onProgress(p);
-  const off = onCancel(() => conv.cancel());
-  try { await conv.execute(); }
-  catch (e) { if (opfs) removeFile(outName).catch(() => {}); throw e; }
-  finally { off(); }
+  const vStats = await vt.computePacketStats().catch(() => null);
+  const aStats = at ? await at.computePacketStats().catch(() => null) : null;
+  let opfs = await canWritable(), target;
+  if (opfs) { const h = await newFile(outName); target = new StreamTarget(await h.createWritable(), { chunked: true, chunkSize: 4 * 1024 * 1024 }); } else target = new BufferTarget();
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: opfs ? 'reserve' : 'in-memory' }), target });
+  const bitrate = Math.round(Math.min(10e6, Math.max(3e6, (file.size * 8) / (dur || 30) * 1.05)));
+  const vsrc = new VideoSampleSource({ codec: 'avc', bitrate, hardwareAcceleration: soft ? 'prefer-software' : 'no-preference' });
+  output.addVideoTrack(vsrc, vStats ? { maximumPacketCount: Math.ceil(vStats.packetCount * 1.1) + 30 } : {});
+  // audio: tal cual si no hay que moverlo (sin perder calidad); si hay que moverlo, se vuelve a codificar
+  let asrc = null, aIter = null, aCfg = null, passthrough = false;
+  if (at) {
+    passthrough = Math.abs(avShift) < 0.01 && at.codec === 'aac';
+    if (passthrough) { asrc = new EncodedAudioPacketSource('aac'); aIter = new EncodedPacketSink(at).packets(); aCfg = await at.getDecoderConfig(); }
+    else { asrc = new AudioSampleSource({ codec: 'aac', bitrate: 128000 }); aIter = new AudioSampleSink(at).samples(); }
+    output.addAudioTrack(asrc, aStats ? { maximumPacketCount: Math.ceil(aStats.packetCount * 1.1) + 60 } : {});
+  }
+  await output.start();
+  let aPend = null, aDone = !at, aFirst = true;
+  const pumpAudio = async (until) => {
+    while (!aDone) {
+      if (!aPend) { const r = await aIter.next(); if (r.done) { aDone = true; break; } aPend = r.value; }
+      const ts = aPend.timestamp - t0 + avShift;
+      if (ts > until) break;
+      if (ts >= 0) {
+        if (passthrough) { await asrc.add(aPend.clone({ timestamp: ts }), aFirst ? { decoderConfig: aCfg } : undefined); aFirst = false; }
+        else { aPend.setTimestamp(ts); await asrc.add(aPend); aPend.close(); }
+      } else if (!passthrough) aPend.close();
+      aPend = null;
+    }
+  };
+  let stopped = false;
+  const off = onCancel(() => { stopped = true; });
+  try {
+    let lastTs = -Infinity, fails = 0, decHw = soft ? 'prefer-software' : 'no-preference';
+    for (;;) {
+      const sink = new CanvasSink(vt, { width: W, height: H, fit: 'fill', poolSize: 2, decoderOptions: { hardwareAcceleration: decHw } });
+      try {
+        for await (const wc of sink.canvases(Number.isFinite(lastTs) ? lastTs : t0)) {
+          if (stopped) checkCancel();
+          if (wc.timestamp <= lastTs + 1e-4 || wc.timestamp < t0 - 1e-4) continue;
+          if (globalThis.__testFailAt && wc.timestamp > globalThis.__testFailAt) { globalThis.__testFailAt = 0; throw new Error('Decoding error.'); } // solo para pruebas
+          const i = find(wc.timestamp);
+          const c = R.render(wc.canvas, F[i].m, plan[i], scale);
+          const smp = new VideoSample(c, { timestamp: wc.timestamp - t0, duration: wc.duration || 1 / 30 });
+          try { await vsrc.add(smp); } catch (e) { throw new EncoderFailed(e); } finally { smp.close(); }
+          lastTs = wc.timestamp;
+          await pumpAudio(wc.timestamp - t0 + 0.5);
+          onProgress(Math.min(0.99, (wc.timestamp - t0) / Math.max(0.1, dur - t0)));
+        }
+        break;
+      } catch (e) {
+        if (isCancelled(e) || e instanceof EncoderFailed) throw e;
+        // se cayó el decodificador: sigo desde el último cuadro listo (por software si estás fuera de la app o ya falló)
+        fails++; if (fails > 8) throw e;
+        console.warn('decodificador caído, reanudo', e);
+        if (fails >= 2 || document.visibilityState === 'hidden') decHw = 'prefer-software';
+        await new Promise((r) => setTimeout(r, 250 * fails));
+      }
+    }
+    await pumpAudio(Infinity);
+    vsrc.close(); if (asrc) asrc.close();
+    await output.finalize();
+  } catch (e) {
+    try { await output.cancel(); } catch (e2) { /* nada */ }
+    if (opfs) removeFile(outName).catch(() => {});
+    throw e;
+  } finally { off(); }
+  onProgress(1);
   return opfs ? getFile(outName) : new File([target.buffer], outName, { type: 'video/mp4' });
 }
 

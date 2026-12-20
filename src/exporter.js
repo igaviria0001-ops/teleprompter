@@ -1,5 +1,5 @@
 // Exportación: MP4 normal con duración correcta, compresión a un peso, partes, solo audio, compartir.
-import { onCancel, checkCancel } from './cancel.js';
+import { onCancel, checkCancel, isCancelled } from './cancel.js';
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, AudioSampleSink, EncodedPacketSink, CanvasSink } from 'mediabunny';
 import { newFile, getFile, removeFile, canWritable } from './storage.js';
 import { ensureAac } from './recorder.js';
@@ -29,6 +29,16 @@ export function audioShiftProcess(shift) {
 }
 
 async function run(inputFile, outName, opts, onProgress, { audioOnly = false } = {}) {
+  try { return await runOnce(inputFile, outName, opts, onProgress, { audioOnly }); }
+  catch (e) {
+    // el decodificador o codificador del teléfono se cayó (pasa al salir de la app): repito por software
+    if (isCancelled(e) || audioOnly || (opts.video && opts.video.discard)) throw e;
+    console.warn('conversión falló, repito por software', e);
+    return runOnce(inputFile, outName, { ...opts, video: { ...(opts.video || {}), hardwareAcceleration: 'prefer-software' } }, onProgress, { audioOnly });
+  }
+}
+
+async function runOnce(inputFile, outName, opts, onProgress, { audioOnly = false } = {}) {
   await ensureAac();
   const input = new Input({ source: new BlobSource(inputFile), formats: ALL_FORMATS });
   const t = await makeTarget(outName);
