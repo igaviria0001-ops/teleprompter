@@ -43,13 +43,8 @@ export async function request({ video = true, audio = true } = {}) {
 export function systemSteps(kind) {
   const p = platform();
   const what = kind === 'camera' ? 'Cámara' : kind === 'microphone' ? 'Micrófono' : 'Cámara y Micrófono';
-  if (p.os === 'android' && p.standalone) return {
-    title: 'Tu teléfono tiene bloqueado el ' + (kind === 'camera' ? 'acceso a la cámara' : 'micrófono') + ' para esta app',
-    steps: ['Sal de la app y <b>mantén presionado</b> el ícono de <b>Teleprompter</b>.', 'Toca <b>Información de la app</b> (la <b>ⓘ</b>).', 'Entra a <b>Permisos</b> → <b>' + what + '</b>.', 'Elige <b>Permitir solo mientras la app está en uso</b>.', 'Vuelve, cierra la app del todo y ábrela otra vez. Luego toca <b>Probar de nuevo</b>.'],
-    alt: 'Revisa también que no esté apagado el interruptor general: baja la barra de notificaciones dos veces y mira que <b>Acceso al micrófono</b> (y a la cámara) esté activado. Y que ninguna otra app (llamada, WhatsApp, grabadora) esté usando el micrófono.',
-  };
   if (p.os === 'android') return {
-    title: 'Tu teléfono tiene bloqueado el ' + (kind === 'camera' ? 'acceso a la cámara' : 'micrófono') + ' para ' + (p.samsung ? 'Samsung Internet' : 'Chrome'),
+    title: 'Tu teléfono tiene bloqueado el ' + (kind === 'camera' ? 'acceso a la cámara' : 'micrófono') + ' para ' + (p.samsung ? 'Samsung Internet' : 'Chrome') + (p.standalone ? ' (la app instalada usa sus permisos, por eso no aparecen en la información de la app)' : ''),
     steps: ['Abre <b>Ajustes</b> del teléfono → <b>Apps</b>.', 'Busca <b>' + (p.samsung ? 'Samsung Internet' : 'Chrome') + '</b> → <b>Permisos</b> → <b>' + what + '</b>.', 'Elige <b>Permitir solo mientras la app está en uso</b>.', 'Vuelve aquí y toca <b>Probar de nuevo</b>.'],
     alt: 'Revisa también que no esté apagado el interruptor general: baja la barra de notificaciones dos veces y mira que <b>Acceso al micrófono</b> (y a la cámara) esté activado.',
   };
@@ -76,11 +71,14 @@ export function platform() {
 // Pasos exactos para activar los permisos que se negaron, según el equipo.
 export function guideSteps() {
   const p = platform();
-  if (p.os === 'android' && p.standalone) return {
-    title: 'En la app instalada (Android)',
-    steps: ['Mantén presionado el ícono de <b>Teleprompter</b> en tu pantalla de inicio.', 'Toca <b>Información de la app</b> (la <b>ⓘ</b>).', 'Entra a <b>Permisos</b>.', 'Toca <b>Cámara</b> y elige <b>Permitir solo mientras la app está en uso</b>. Haz lo mismo con <b>Micrófono</b>.', 'Vuelve aquí y toca <b>Ya los activé</b>.'],
-    alt: 'Si no aparece ahí: abre Chrome → ⋮ → Configuración → Configuración de sitios → Cámara (y luego Micrófono) → busca esta página en "Bloqueados" y cámbiala a Permitir.',
-  };
+  if (p.os === 'android' && p.standalone) {
+    const br = p.samsung ? 'Samsung Internet' : 'Chrome';
+    return {
+      title: 'En la app instalada (Android)',
+      steps: [`La app instalada usa los permisos de <b>${br}</b>, por eso en la información de la app no aparecen la cámara ni el micrófono.`, `Abre <b>${br}</b> (el navegador) → ${p.samsung ? '<b>☰</b> → <b>Ajustes</b> → <b>Sitios y descargas</b> → <b>Permisos del sitio</b>' : '<b>⋮</b> → <b>Configuración</b> → <b>Configuración de sitios</b>'}.`, 'Entra a <b>Micrófono</b> (y luego a <b>Cámara</b>) y busca esta página: ponla en <b>Permitir</b>.', 'Cierra la app del todo, ábrela otra vez y toca <b>Ya los activé</b>.'],
+      alt: `Si sigue igual: Ajustes del teléfono → Aplicaciones → <b>${br}</b> → Permisos → Micrófono y Cámara → Permitir solo mientras la app está en uso.`,
+    };
+  }
   if (p.os === 'android') return {
     title: p.samsung ? 'En Samsung Internet' : 'En Chrome (Android)',
     steps: p.samsung
