@@ -9,6 +9,7 @@ import { idb, uid, getFile, removeFile, persist, storageEstimate } from './stora
 import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
+import { states as permStates, request as permRequest, guideSteps, watch as permWatch } from './perms.js';
 import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer } from './gaze.js';
 
 const app = document.getElementById('app');
@@ -35,6 +36,9 @@ const ICON = {
   eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l8-4 8 4v10l-8 4-8-4z"/><path d="M4 7l8 4 8-4M12 11v10"/></svg>',
   wrench: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
+  cam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6.5" width="13" height="11" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5"/></svg>',
+  mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>',
   pen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
 };
 
@@ -73,6 +77,8 @@ async function route() {
   if (view === 'toma' && id) return viewReview(id);
   if (view === 'reparar') return viewRepair();
   if (view === 'tomas') return viewTakes();
+  if (view === 'permisos') return viewPerms(id);
+  if (view === 'bienvenida') return viewWelcome();
   return viewHome();
 }
 window.addEventListener('hashchange', route);
@@ -87,8 +93,10 @@ async function viewHome() {
   <div class="page">
     <div class="top">
       <div class="brand">${ICON.logo}<span class="word">Teleprompter</span></div>
+      <button class="perm-btn" id="permBtn" aria-label="Permisos"><i class="pd"></i>${ICON.shield}</button>
       <button class="install hide" id="installBtn">${ICON.install}Instalar</button>
     </div>
+    <div id="permAlert"></div>
     <section class="hero">
       <span class="tally">Al aire</span>
       <h2 style="margin-top:16px">Tu discurso,<br><em>a tu ritmo.</em></h2>
@@ -120,6 +128,98 @@ async function viewHome() {
   $('#repairBtn').onclick = () => go('#/reparar');
   const tb = $('#takesBtn'); if (tb) tb.onclick = () => go('#/tomas');
   setupInstallButton($('#installBtn'));
+  $('#permBtn').onclick = () => go('#/permisos');
+  const ps = await permStates();
+  const bad = Object.values(ps).includes('denied'), pending = Object.values(ps).includes('prompt');
+  $('#permBtn .pd').className = 'pd ' + (bad ? 'bad' : pending ? 'warn' : Object.values(ps).every((v) => v === 'granted') ? 'ok' : '');
+  if (bad) $('#permAlert').innerHTML = `<button class="perm-alert" id="permFix">${ICON.shield}<span class="grow"><b>Falta permiso de ${ps.camera === 'denied' && ps.microphone === 'denied' ? 'cámara y micrófono' : ps.camera === 'denied' ? 'cámara' : 'micrófono'}</b><br>Sin eso no puedo grabarte. Toca aquí y te muestro cómo activarlo.</span><span class="chev">›</span></button>`;
+  const fx = $('#permFix'); if (fx) fx.onclick = () => go('#/permisos');
+}
+
+// ---------------- bienvenida y permisos ----------------
+async function viewWelcome() {
+  app.innerHTML = `
+  <div class="page welcome">
+    <div class="top"><div class="brand">${ICON.logo}<span class="word">Teleprompter</span></div></div>
+    <section class="hero"><h2>Antes de empezar,<br><em>dos permisos.</em></h2>
+      <p>Para grabarte necesito la cámara, y para seguir tu voz, el micrófono. Todo se queda en tu equipo: nada se sube a internet.</p></section>
+    <div class="perm-rows">
+      <div class="perm-row"><span class="pi">${ICON.cam}</span><div class="grow"><b>Cámara</b><div class="s">Para grabar tu video y ver cómo sales.</div></div></div>
+      <div class="perm-row"><span class="pi">${ICON.mic}</span><div class="grow"><b>Micrófono</b><div class="s">Para el sonido del video y para que el texto siga tu voz.</div></div></div>
+    </div>
+    <p class="small muted" style="margin:14px 2px">Al tocar el botón, el navegador te preguntará. Elige <b style="color:var(--ink)">Permitir</b> (si te da a escoger, "mientras usas la app").</p>
+  </div>
+  <div class="bar-bottom"><button class="btn" id="later">Ahora no</button><button class="btn primary" id="allow">${ICON.shield} Permitir</button></div>`;
+  const done = async () => { await idb.put('kv', true, 'welcomed'); go('#/'); };
+  $('#later').onclick = done;
+  $('#allow').onclick = async () => {
+    const r = await permRequest();
+    if (r.ok) { toast('¡Listo! Cámara y micrófono activados'); return done(); }
+    await idb.put('kv', true, 'welcomed'); go('#/permisos');
+  };
+}
+
+const PERM_LABEL = { granted: ['Permitido', 'ok'], prompt: ['Sin decidir', 'warn'], denied: ['Bloqueado', 'bad'], unknown: ['Sin revisar', ''] };
+async function viewPerms() {
+  let stopWatch = null, testStream = null, raf = 0, actx = null;
+  const render = async () => {
+    const ps = await permStates();
+    const anyDenied = Object.values(ps).includes('denied');
+    const allOk = Object.values(ps).every((v) => v === 'granted');
+    const g = guideSteps();
+    const row = (k, icon, label, why) => { const [t, c] = PERM_LABEL[ps[k]] || PERM_LABEL.unknown; return `<div class="perm-row"><span class="pi">${icon}</span><div class="grow"><b>${label}</b><div class="s">${why}</div></div><span class="pill ${c}">${t}</span></div>`; };
+    app.innerHTML = `
+    <div class="page">
+      <div class="top"><button class="back" id="back">${ICON.back}</button><h1>Permisos</h1></div>
+      <div class="perm-rows">
+        ${row('camera', ICON.cam, 'Cámara', 'Para grabar tu video.')}
+        ${row('microphone', ICON.mic, 'Micrófono', 'Para el sonido y para seguir tu voz.')}
+      </div>
+      ${allOk ? `<div class="check" style="margin-top:14px">✓ Todo listo: puedes grabar.</div>` : ''}
+      ${!anyDenied && !allOk ? `<button class="btn primary big" id="ask" style="width:100%;margin-top:14px">${ICON.shield} Permitir cámara y micrófono</button><p class="small muted">El navegador te preguntará: elige <b style="color:var(--ink)">Permitir</b>.</p>` : ''}
+      ${anyDenied ? `<div class="card" style="margin-top:14px"><h2><span class="ic">${ICON.shield}</span>Cómo activarlos</h2>
+        <p class="small muted" style="margin-top:0">Los bloqueaste antes, así que el navegador ya no vuelve a preguntar. Pasos ${esc(g.title.replace(/^En /, 'en '))}:</p>
+        <ol class="steps">${g.steps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>
+        <p class="small muted">${g.alt}</p>
+        <button class="btn primary" id="recheck" style="width:100%">Ya los activé</button></div>` : ''}
+      <div class="card"><h2><span class="ic">${ICON.cam}</span>Probar cámara y micrófono</h2>
+        <p class="small muted" style="margin-top:0">Mira si te ves y si la barra se mueve cuando hablas.</p>
+        <div class="test hide" id="test"><video id="tv" muted playsinline autoplay></video><div class="lvl"><i id="tl"></i></div></div>
+        <button class="btn" id="tryBtn">Probar ahora</button></div>
+    </div>`;
+    $('#back').onclick = () => history.length > 1 ? history.back() : go('#/');
+    const ask = $('#ask'); if (ask) ask.onclick = async () => { const r = await permRequest(); toast(r.ok ? '¡Listo! Permisos activados' : 'No se activaron'); render(); };
+    const rc = $('#recheck'); if (rc) rc.onclick = async () => { const r = await permRequest(); if (r.ok) { toast('¡Perfecto! Ya funcionan'); render(); } else toast('Todavía están bloqueados. Revisa los pasos y vuelve a intentar', 4000); };
+    $('#tryBtn').onclick = startTest;
+  };
+  async function startTest() {
+    stopTest();
+    try { testStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: true }); }
+    catch (e) { toast(mediaError(e), 5000); return render(); }
+    $('#test').classList.remove('hide'); const v = $('#tv'); v.srcObject = testStream; v.play().catch(() => {});
+    actx = new AudioContext(); const an = actx.createAnalyser(); an.fftSize = 512; actx.createMediaStreamSource(testStream).connect(an);
+    const buf = new Float32Array(an.fftSize);
+    const tick = () => { an.getFloatTimeDomainData(buf); let a = 0; for (const x of buf) a += x * x; const lvl = Math.min(100, Math.sqrt(a / buf.length) * 400); const el = document.getElementById('tl'); if (el) el.style.width = lvl + '%'; raf = requestAnimationFrame(tick); };
+    tick();
+    $('#tryBtn').textContent = 'Detener prueba'; $('#tryBtn').onclick = () => { stopTest(); render(); };
+  }
+  function stopTest() { cancelAnimationFrame(raf); if (testStream) testStream.getTracks().forEach((t) => t.stop()); testStream = null; try { actx && actx.close(); } catch (e) { /* nada */ } actx = null; }
+  await render();
+  stopWatch = await permWatch(() => { if (!testStream) render(); });
+  cleanup = () => { stopTest(); stopWatch && stopWatch(); };
+}
+
+// Aviso cuando falta un permiso en medio del uso, con los pasos ahí mismo.
+function permissionOverlay(onRetry) {
+  const g = guideSteps();
+  const el = document.createElement('div'); el.className = 'overlay';
+  el.innerHTML = `<div class="box" style="text-align:left"><h3 style="text-align:center">Falta un permiso</h3>
+    <p style="text-align:center">El navegador tiene bloqueada la cámara o el micrófono. Pasos ${esc(g.title.replace(/^En /, 'en '))}:</p>
+    <ol class="steps">${g.steps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>
+    <div class="row" style="margin-top:10px"><button class="btn" id="po-close">Cerrar</button><button class="btn primary grow" id="po-retry">Ya los activé</button></div></div>`;
+  document.body.appendChild(el);
+  el.querySelector('#po-close').onclick = () => el.remove();
+  el.querySelector('#po-retry').onclick = async () => { el.remove(); onRetry && onRetry(); };
 }
 
 // ---------------- instalar ----------------
@@ -432,8 +532,9 @@ async function viewPrompter(id, recordMode) {
   let hudT = 0;
   const showHud = () => { stage.classList.remove('clean'); clearTimeout(hudT); if (P.running && settings.cleanHud && recorder) hudT = setTimeout(() => stage.classList.add('clean'), 3000); };
 
+  const showMediaErr = (e) => { if (e && e.name === 'NotAllowedError') permissionOverlay(() => ensureForMode().catch(showMediaErr)); else toast(mediaError(e), 5000); };
   const toggle = async () => {
-    if (!P.running) { await ensureForMode().catch((e) => toast(mediaError(e))); }
+    if (!P.running) { await ensureForMode().catch(showMediaErr); }
     P.toggle(); refreshPlay(); showHud();
   };
   playBtn.onclick = (e) => { e.stopPropagation(); toggle(); };
@@ -553,7 +654,7 @@ async function viewPrompter(id, recordMode) {
   let timerT = 0;
   async function toggleRecord() {
     if (recorder && recorder.state === 'recording') return stopRecording();
-    try { await ensureMedia(); } catch (e) { return toast(mediaError(e), 5000); }
+    try { await ensureMedia(); } catch (e) { return showMediaErr(e); }
     if (P.mode === 'voz') await startVoice();
     const free = await storageEstimate();
     if (free && free.free < 300e6) toast('Queda poco espacio en el equipo; la grabación podría cortarse', 4000);
@@ -660,7 +761,7 @@ async function viewPrompter(id, recordMode) {
   const loop = (now) => { P.frame(now); raf = requestAnimationFrame(loop); };
   raf = requestAnimationFrame(loop);
   setStatus(recordMode ? 'Toca ● para grabar, o ▶ para probar sin grabar' : 'Toca ▶ o el texto para empezar');
-  if (recordMode || settings.showCamera) ensureMedia().then(() => { if (P.mode === 'voz') startVoice(); }).catch((e) => setStatus(mediaError(e)));
+  if (recordMode || settings.showCamera) ensureMedia().then(() => { if (P.mode === 'voz') startVoice(); }).catch((e) => { setStatus(mediaError(e)); showMediaErr(e); });
 
   cleanup = async () => {
     alive = false; cancelAnimationFrame(raf); clearInterval(timerT);
@@ -675,7 +776,7 @@ async function viewPrompter(id, recordMode) {
 
 function mediaError(e) {
   const n = e && e.name;
-  if (n === 'NotAllowedError') return 'Necesito permiso de cámara y micrófono. Actívalo en el candado de la barra de direcciones.';
+  if (n === 'NotAllowedError') return 'Falta el permiso de cámara o micrófono.';
   if (n === 'NotFoundError') return 'No encontré cámara o micrófono.';
   if (n === 'NotReadableError') return 'Otra app está usando la cámara o el micrófono.';
   return 'No pude abrir la cámara o el micrófono: ' + (e && e.message || e);
@@ -829,6 +930,7 @@ async function viewRepair() {
 // ---------------- arranque ----------------
 (async () => {
   await loadSettings();
+  if (!(await idb.get('kv', 'welcomed').catch(() => true)) && !location.hash.replace(/^#\/?/, '')) location.hash = '#/bienvenida';
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   route();
   capabilities().then((c) => { window.__caps = c; });
