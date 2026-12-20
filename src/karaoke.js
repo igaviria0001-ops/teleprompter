@@ -10,13 +10,14 @@ function syllableList(words) {
     const prev = words[i - 1];
     const lineStart = i === 0 || !!(prev && (prev.lineBreak || prev.para !== w.para));
     const punctBefore = !!(prev && PUNCT.test(prev.text));
+    const sentence = !!(prev && /[.!?…]["»”')\]]*$/.test(prev.text)); // empieza frase: casi siempre después de una pausa
     const n = Math.max(1, w.syl || 1);
     const next = words[i + 1];
     const lineEnd = !next || !!(w.lineBreak || next.para !== w.para);
     // sinalefa: vocal final + vocal inicial de la siguiente palabra se cantan en una sola sílaba
     const vEnd = /[aeiouáéíóúy]$/i.test(w.text.replace(/[^\p{L}]+$/u, '')), vStartNext = next && /^[aeiouáéíóúh]/i.test(next.text.replace(/^[^\p{L}]+/u, ''));
     const vStart = prev && !lineStart && /^[aeiouáéíóúh]/i.test(w.text.replace(/^[^\p{L}]+/u, '')) && /[aeiouáéíóúy]$/i.test(prev.text.replace(/[^\p{L}]+$/u, ''));
-    for (let k = 0; k < n; k++) L.push({ wi: i, first: k === 0, last: k === n - 1, lineStart: k === 0 && lineStart, punct: k === 0 && punctBefore, lineEnd: k === n - 1 && lineEnd, sina: (k === 0 && vStart) || (k === n - 1 && vEnd && vStartNext && !lineEnd) });
+    for (let k = 0; k < n; k++) L.push({ wi: i, first: k === 0, last: k === n - 1, lineStart: k === 0 && (lineStart || sentence), punct: k === 0 && punctBefore, lineEnd: k === n - 1 && lineEnd, sina: (k === 0 && vStart) || (k === n - 1 && vEnd && vStartNext && !lineEnd) });
   });
   return L;
 }
@@ -45,8 +46,8 @@ export function karaokeTimes(words, nuclei, { anchors = new Map(), lyricStart = 
   };
   const CLEAD = forceStart ? 2 : 0.25, CTAIL = 0.7;
   // vocal que sobra: más barata si es la misma vocal sostenida en otra nota, o un sonido suelto entre silencios ("oh", "yeah")
-  const cxOf = nu.map((x, j) => { const after = nu[j + 1] ? nu[j + 1].gap : 9; if (x.gap >= 0.6 && after >= 0.6) return 0.3; return 0.8 - 0.45 * Math.max(0, ((x.sim || 0) - 0.6) / 0.4); });
-  const ck = (i) => (!Number.isNaN(anchorOf[i]) ? 8 : syl[i].lineStart ? 1.5 : syl[i].sina ? 0.3 : 0.7);
+  const cxOf = nu.map((x, j) => { const after = nu[j + 1] ? nu[j + 1].gap : 9; if (x.weak) return 0.3; if (x.gap >= 0.6 && after >= 0.6) return 0.3; return 0.8 - 0.45 * Math.max(0, ((x.sim || 0) - 0.6) / 0.4); });
+  const ck = (i) => (!Number.isNaN(anchorOf[i]) ? 8 : syl[i].lineStart ? 1.5 : syl[i].sina ? 0.3 : 0.55);
   const cols = N + 1;
   const D = new Float32Array((S + 1) * cols);
   const B = new Uint8Array((S + 1) * cols); // 1 empareja, 2 vocal de más, 3 sílaba sin vocal propia

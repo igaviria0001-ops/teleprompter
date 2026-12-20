@@ -93,12 +93,18 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
     const first = parsed.units.findIndex((u, k) => unitTimes[k] && unitTimes[k].matched);
     if (first < 0) method = 'silabas';
   }
-  if (method !== 'voz') detectedStart = vocalOnset(pcm, 16000, segments);
-  const map0 = buildTimeMap(parsed, unitTimes, segments, duration, method === 'voz' ? {} : { lyricStart: detectedStart });
-  // karaoke: cada sílaba con una vocal real del audio (rápido donde se canta rápido, lento donde se alarga)
+  const vocal = vocalOnset(pcm, 16000, segments); // donde empieza a sonar una voz (cualquier idioma)
+  const map0 = buildTimeMap(parsed, unitTimes, segments, duration, method === 'voz' ? {} : { lyricStart: vocal });
   onStatus('Midiendo cada sílaba del audio…', 0.97);
   const nuclei = syllableNuclei(pcm, 16000);
-  const kar = karaokeFrom(parsed, unitTimes, nuclei, { lyricStart: method === 'voz' ? null : detectedStart, duration });
+  // inicio de la letra: con el reconocedor, lo que da su primera palabra oída (hacia atrás a tu ritmo); sin él, la voz.
+  // Después lo afino al comienzo de sílaba más cercano que venga tras un silencio.
+  detectedStart = method === 'voz' ? map0.start[0] : vocal;
+  if (method === 'voz' && Math.abs(vocal - detectedStart) < 0.6) detectedStart = Math.min(detectedStart, vocal);
+  const snap = nuclei.filter((x) => x.gap >= 0.25 && Math.abs(x.on - detectedStart) <= 0.4).sort((a, b) => Math.abs(a.on - detectedStart) - Math.abs(b.on - detectedStart))[0];
+  if (snap) detectedStart = snap.on;
+  // karaoke: cada sílaba con una vocal real del audio (rápido donde se canta rápido, lento donde se alarga)
+  const kar = karaokeFrom(parsed, unitTimes, nuclei, { lyricStart: detectedStart, duration, forceStart: true });
   const map = kar || { start: map0.start };
   const matchedWords = new Set(); parsed.units.forEach((u, k) => { if (unitTimes[k] && unitTimes[k].matched) matchedWords.add(u.wi); });
   const coverage = parsed.words.length ? matchedWords.size / parsed.words.length : 0;
@@ -108,7 +114,7 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
     nuclei: nuclei.map((x) => [r2(x.t), r2(x.on), r2(Math.min(9, x.gap)), r2(x.end)]), karaoke: !!kar, sylMatch: kar ? +kar.matched.toFixed(2) : 0,
     segments, recognizedCount: recognized.length,
     unitTimes: unitTimes.map((u) => (u && u.matched ? { t: +u.t.toFixed(3), matched: true, sim: u.sim } : { matched: false })),
-    lyricStart: map.start[0], autoStart: map.start[0], detectedStart, speak: parsed.speak, phonetic: parsed.phonetic,
+    lyricStart: +detectedStart.toFixed(3), autoStart: +detectedStart.toFixed(3), detectedStart, speak: parsed.speak, phonetic: parsed.phonetic,
   };
 }
 

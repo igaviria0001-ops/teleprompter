@@ -163,9 +163,9 @@ export function syllableNuclei(pcm, sampleRate = 16000) {
     for (let i = 0; i < hop; i++) { const x = pcm[o + i]; hi = aHi * hi + (1 - aHi) * x; lo = aLo * lo + (1 - aLo) * x; const b = hi - lo; band[o + i] = b; acc += b * b; }
     E[f] = 10 * Math.log10(acc / hop + 1e-10);
   }
-  // suavizado de ~50 ms
+  // suavizado de ~30 ms (las sílabas rápidas duran unos 70 ms)
   const S = new Float32Array(n);
-  for (let f = 0; f < n; f++) { let a = 0, c = 0; for (let k = Math.max(0, f - 2); k <= Math.min(n - 1, f + 2); k++) { a += E[k]; c++; } S[f] = a / c; }
+  for (let f = 0; f < n; f++) { let a = 0, c = 0; for (let k = Math.max(0, f - 1); k <= Math.min(n - 1, f + 1); k++) { a += E[k]; c++; } S[f] = a / c; }
   const sorted = Float32Array.from(S).sort();
   const floor = sorted[Math.floor(n * 0.1)], top = sorted[Math.floor(n * 0.98)];
   const thr = floor + (top - floor) * 0.3; // por encima del ruido de fondo
@@ -193,10 +193,17 @@ export function syllableNuclei(pcm, sampleRate = 16000) {
     peaks.push(f);
   }
   // dos picos sin un valle claro entre ellos (vibrato, vocal larga) son la misma sílaba: me quedo con el más alto
-  const merged = [];
+  // con un valle chico (1 a 3 dB) puede ser una sílaba rápida o un vibrato: la dejo marcada como "débil",
+  // y el emparejamiento la usa solo si a la letra le faltan vocales en ese tramo
+  const merged = [], weakSet = new Set();
   for (const f of peaks) {
     const p = merged[merged.length - 1];
-    if (p != null) { let v = Infinity; for (let g = p; g <= f; g++) if (S[g] < v) v = S[g]; if (Math.min(S[p], S[f]) - v < 3) { if (S[f] > S[p]) merged[merged.length - 1] = f; continue; } }
+    if (p != null) {
+      let v = Infinity; for (let g = p; g <= f; g++) if (S[g] < v) v = S[g];
+      const dip = Math.min(S[p], S[f]) - v;
+      if (dip < 1) { if (S[f] > S[p]) { weakSet.delete(p); merged[merged.length - 1] = f; } continue; }
+      if (dip < 3) weakSet.add(f);
+    }
     merged.push(f);
   }
   peaks.length = 0; peaks.push(...merged);
@@ -212,7 +219,7 @@ export function syllableNuclei(pcm, sampleRate = 16000) {
     on = vAt;
     // silencio antes: tiempo bajo el umbral entre la sílaba anterior y esta
     let quiet = 0; for (let g = Math.max(back, f - 300); g < f; g++) if (S[g] < thr) quiet++;
-    out.push({ t: f * 0.01, on: on * 0.01, gap: out.length ? quiet * 0.01 : 9 });
+    out.push({ t: f * 0.01, on: on * 0.01, gap: out.length ? quiet * 0.01 : 9, weak: weakSet.has(f) });
     prevEnd = f;
   }
   void prevEnd;
