@@ -268,3 +268,7 @@ ol.steps b { color: var(--amber); }
 @keyframes kpulse { to { transform: scale(1.12); } }
 .overlay .ov-x { position: absolute; top: 12px; right: 12px; width: 40px; height: 40px; border-radius: 14px; display: grid; place-items: center; color: var(--text, #fbf7f1); background: rgba(255, 255, 255, .06); border: 1px solid var(--line2, rgba(255,255,255,.12)); }
 .overlay .ov-x:active { transform: scale(.92); }
+
+.pocket { position: fixed; inset: 0; z-index: 9999; background: #000; display: grid; place-items: center; cursor: pointer; }
+.pocket div { text-align: center; color: #3a3530; font: 600 14px/1.4 var(--sans); }
+.pocket b { display: block; font: 700 44px/1 var(--sans); color: #4a443d; margin-bottom: 8px; }

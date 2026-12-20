@@ -32,7 +32,10 @@ export function beginJob(title) {
   }
   el.play().catch(() => {});
   setMeta(title, 0);
-  if ('wakeLock' in navigator && document.visibilityState === 'visible') navigator.wakeLock.request('screen').then((w) => { wake = w; }).catch(() => {});
+  // que la pantalla no se apague mientras trabajo (Android frena mucho las apps cuando la pantalla se apaga o sales)
+  const lock = () => { if ('wakeLock' in navigator && document.visibilityState === 'visible' && active) navigator.wakeLock.request('screen').then((w) => { wake = w; w.addEventListener('release', () => { if (wake === w) wake = null; }); }).catch(() => {}); };
+  lock();
+  if (!beginJob.vis) { beginJob.vis = true; document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && active && !wake) lock(); }); }
   if ('Notification' in window && Notification.permission === 'default') { try { Notification.requestPermission().catch(() => {}); } catch (e) { /* nada */ } }
   let titleNow = title;
   return {

@@ -927,7 +927,7 @@ function overlay(title, text, { onCancel = null } = {}) {
   el.innerHTML = `<div class="box">${onCancel ? `<button class="ov-x" aria-label="Cancelar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>` : ''}<div class="spinner"></div><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
   document.body.appendChild(el);
   if (onCancel) el.querySelector('.ov-x').onclick = () => { el.remove(); onCancel(); };
-  return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, note: (t) => { const n = document.createElement('p'); n.className = 'small muted'; n.style.marginTop = '12px'; n.textContent = t; el.querySelector('.box').appendChild(n); }, close: () => el.remove() };
+  return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, note: (t) => { const n = document.createElement('p'); n.className = 'small muted'; n.style.marginTop = '12px'; n.textContent = t; el.querySelector('.box').appendChild(n); }, action: (label, fn) => { const b = document.createElement('button'); b.className = 'btn'; b.style.marginTop = '12px'; b.textContent = label; b.onclick = fn; el.querySelector('.box').appendChild(b); }, close: () => el.remove() };
 }
 
 // ---------------- revisión y exportación ----------------
@@ -1005,9 +1005,19 @@ async function viewReview(id) {
     let ended = false; const endBg = () => { if (!ended) { ended = true; bg.end(); } };
     const token = newToken();
     const ov = overlay(label, 'Lo hago aquí mismo en tu equipo, sin subir nada.', { onCancel: () => { cancelToken(token); endBg(); toast('Cancelado'); } });
-    ov.note('Puedes salir de la app: sigo trabajando' + ('Notification' in window && Notification.permission !== 'denied' ? ' y te aviso con una notificación cuando termine.' : '.') + ' Solo no la cierres desde las apps recientes.');
+    ov.note('Para que vaya a toda velocidad, deja la app abierta: usa "Pantalla negra" y deja el teléfono a un lado. Si sales de la app, Android la frena mucho.' + ('Notification' in window && Notification.permission !== 'denied' ? ' Al terminar te aviso con una notificación.' : ''));
+    let pocket = null;
+    ov.action('Pantalla negra (sigue rápido)', () => {
+      // pantalla negra: la app sigue al frente (sin freno de Android), casi no gasta batería y no se apaga sola
+      pocket = document.createElement('div'); pocket.className = 'pocket';
+      pocket.innerHTML = '<div><b>0%</b><span>Sigo trabajando · toca para volver</span></div>';
+      pocket.onclick = () => { pocket.remove(); pocket = null; };
+      document.body.appendChild(pocket);
+    });
+    const setPocket = (p) => { if (pocket) pocket.querySelector('b').textContent = Math.round(p * 100) + '%'; };
     try {
-      const res = await fn((p) => { ov.progress(p); bg.progress(p); }, (t) => ov.text(t));
+      const res = await fn((p) => { ov.progress(p); bg.progress(p); setPocket(p); }, (t) => ov.text(t));
+      if (pocket) { pocket.remove(); pocket = null; }
       clearToken(token);
       if (token.cancelled) return;
       ov.close(); endBg();
@@ -1016,6 +1026,7 @@ async function viewReview(id) {
       out.innerHTML = files.map((f, i) => `<div class="item" style="margin-bottom:6px"><div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${fmtSize(f.size)}</div></div><button class="btn small primary" data-i="${i}">Guardar</button></div>`).join('');
       $$('[data-i]', out).forEach((b) => b.onclick = () => shareOrDownload(files[+b.dataset.i]));
     } catch (e) {
+      if (pocket) { pocket.remove(); pocket = null; }
       clearToken(token); ov.close(); endBg();
       if (token.cancelled || isCancelled(e)) return; // lo cancelaste: no hay nada que avisar
       console.error(e); toast(e.message || String(e), 6000); notifyDone('No pude terminar', e.message || String(e), location.hash);

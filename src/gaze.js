@@ -187,9 +187,9 @@ function zeroPhase(arr, alpha) {
 // Naturalidad automática: cuánto movimiento real de los ojos se conserva, medido en grados de giro del ojo.
 // La gente nota que alguien desvía la mirada a partir de ~1° (y lo nota menos si la desviación es hacia abajo);
 // los micromovimientos naturales de un ojo que mira fijo son de menos de 0,5°. Busco que lo que quede de la lectura
-// no pase de 0,4° (casi nunca: el 99% del tiempo), para que los ojos sigan vivos sin que se note que lees.
+// no pase de 0,6° (el 99% del tiempo): por debajo de lo que se nota (~1°), y con movimiento real de sobra para que nunca se vea falso.
 const EYE_DEG = (30 / 12) * 57.3; // 1 ancho de ojo (≈30 mm) de corrimiento del iris ≈ 143° sobre un globo de 12 mm de radio (para ángulos chicos)
-const AUTO_TARGET_DEG = 0.4;
+const AUTO_TARGET_DEG = 0.6;
 export function planCorrection(an, opts = {}) {
   if (opts.naturalness != null && opts.naturalness !== 'auto') return { ...planOnce(an, opts), naturalness: opts.naturalness };
   const probe = 0.2;
@@ -283,9 +283,12 @@ uniform vec4 eC[2]; // irisX, irisY (normalizado), dx, dy (normalizado)
 uniform vec4 dA[2]; // ojo de referencia: cx, cy, ax, ay
 uniform vec4 dB[2]; // ojo de referencia: width, up, down, peso HD (0..1)
 uniform vec4 dC[2]; // desplazamiento fino (micromovimientos), en anchos de ojo
+uniform vec4 dI[2]; // iris de la referencia: x, y, radio (normalizados por ancho)
 vec2 toEye(vec2 p, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return vec2(dot(p - A.xy, ax), dot(p - A.xy, ny)) / W; }
 vec2 fromEye(vec2 q, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return A.xy + (q.x * ax + q.y * ny) * W; }
 vec3 T(vec2 q, vec4 A, float W){ return texture2D(tex, fromEye(q, A, W) / res).rgb; }
+vec3 Dn(vec2 q, vec4 A, float W){ return texture2D(don, fromEye(q, A, W) / dres).rgb; }
+float lum(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }
 void main(){
   vec2 p = uv * res; vec2 off = vec2(0.);
   float ew = 0.; vec3 ec = vec3(0.);
@@ -317,6 +320,13 @@ void main(){
         float xl = max(-hw, src.x - R * 1.38), xr = min(hw, src.x + R * 1.38);
         vec3 cl = T(vec2(xl, yr), eA[k], W), cr = T(vec2(xr, yr), eA[k], W);
         vec3 sclera = mix(cl, cr, clamp((q.x - xl) / max(0.01, xr - xl), 0., 1.));
+        // textura: el detalle fino (grano del video, venitas, brillo) del blanco real que queda al otro lado del borde
+        float mx = q.x < src.x ? clamp(2. * xl - q.x, -hw, hw) : clamp(2. * xr - q.x, -hw, hw);
+        float st = 0.012;
+        vec2 qs = vec2(mx, yr);
+        vec3 tc = T(qs, eA[k], W);
+        vec3 tb = (T(qs + vec2(st, 0.), eA[k], W) + T(qs - vec2(st, 0.), eA[k], W) + T(qs + vec2(0., st), eA[k], W) + T(qs - vec2(0., st), eA[k], W)) * 0.25;
+        sclera += (tc - tb) * 0.9;
         float oldIris = 1. - smoothstep(R * 1.12, R * 1.32, length(q - src)); // incluye el anillo oscuro del borde del iris
         vec3 base = mix(T(q, eA[k], W), sclera, oldIris);
         float ai = 1. - smoothstep(R * 0.86, R * 1.06, length(q - dst));
@@ -329,26 +339,42 @@ void main(){
         ec += col * am; ew += am;
       }
     }
-    // ---- HD: ojo de referencia ----
+    // ---- HD: ojo de referencia, solo dentro de la abertura del ojo de este cuadro ----
+    // Los párpados, pestañas y piel siempre son los de este cuadro (si vinieran de otro momento se ve "pegado").
     float wd = dB[k].w; float WD = dB[k].x;
     if (wd > 0.001 && WD > 1.) {
-      float top = min(up, dB[k].y) - 0.13, bot = max(dn, dB[k].z) + 0.05;
-      float ycH = (top + bot) * 0.5, bH = max(0.12, (bot - top) * 0.5), aH = 0.62;
-      float eh = pow(q.x / aH, 2.) + pow((q.y - ycH) / bH, 2.);
-      float mH = (1. - smoothstep(0.45, 1.0, eh)) * wd;
+      float px = clamp(1. - 4. * q.x * q.x, 0., 1.);
+      float yU = up * px, yD = dn * px;
+      float lb = max(0.035, 0.22 * (dn - up)) * px;
+      float mH = smoothstep(yU + lb * 0.45, yU + lb * 1.15, q.y) * smoothstep(yD + 0.012, yD - 0.022, q.y) * smoothstep(0.5, 0.41, abs(q.x)) * wd;
       if (mH > 0.001) {
-        vec2 dp = fromEye(q - dC[k].xy, dA[k], WD);
-        vec3 sT = vec3(0.), sD = vec3(0.);
+        vec2 qd = q - dC[k].xy;
+        float st = 0.014;
+        vec3 dc = Dn(qd, dA[k], WD);
+        vec3 db = (Dn(qd + vec2(st, 0.), dA[k], WD) + Dn(qd - vec2(st, 0.), dA[k], WD) + Dn(qd + vec2(0., st), dA[k], WD) + Dn(qd - vec2(0., st), dA[k], WD)) * 0.25;
+        vec3 fc = T(q, eA[k], W);
+        vec3 fb = (T(q + vec2(st, 0.), eA[k], W) + T(q - vec2(st, 0.), eA[k], W) + T(q + vec2(0., st), eA[k], W) + T(q - vec2(0., st), eA[k], W)) * 0.25;
+        // luz y nitidez de este cuadro, medidas alrededor del ojo en los dos (si este cuadro está movido, la referencia se suaviza igual)
+        vec3 sT = vec3(0.), sD = vec3(0.); float hT = 0., hD = 0.;
         for (int r = 0; r < 8; r++) {
           float ang = float(r) * 0.7853982;
-          vec2 rq = vec2(cos(ang) * 0.78, ycH + sin(ang) * (bH + 0.16));
-          sT += texture2D(tex, fromEye(rq, eA[k], W) / res).rgb;
-          sD += texture2D(don, fromEye(rq, dA[k], WD) / dres).rgb;
+          vec2 rq = vec2(cos(ang) * 0.36, (up + dn) * 0.5 + sin(ang) * max(0.06, (dn - up) * 0.45));
+          vec3 a1 = T(rq, eA[k], W), b1 = Dn(rq, dA[k], WD);
+          sT += a1; sD += b1;
+          hT += abs(lum(a1) - lum(T(rq + vec2(st, 0.), eA[k], W)));
+          hD += abs(lum(b1) - lum(Dn(rq + vec2(st, 0.), dA[k], WD)));
         }
         vec3 gc = clamp((sT + 0.02) / (sD + 0.02), 0.7, 1.45);
-        float gl = clamp((dot(sT, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(sD, vec3(0.299, 0.587, 0.114)) + 0.02), 0.6, 1.6);
+        float gl = clamp((lum(sT) + 0.02) / (lum(sD) + 0.02), 0.6, 1.6);
         vec3 gain = mix(vec3(gl), gc, 0.45);
-        hdc += texture2D(don, dp / dres).rgb * gain * mH; hdw += mH;
+        float sharp = clamp((hT + 0.004) / (hD + 0.004), 0.35, 1.15);
+        // detalle fino: en el blanco del ojo uso el de este cuadro (grano y textura reales); en el iris, el de la referencia
+        float inD = 1. - smoothstep(dI[k].z * 1.0, dI[k].z * 1.3, length(q - dC[k].xy - dI[k].xy));
+        float inO = 1. - smoothstep(R * 1.05, R * 1.35, length(q - src));
+        float useF = (1. - inD) * (1. - inO);
+        vec3 det = mix((dc - db) * sharp, fc - fb, useF);
+        vec3 col = db * gain + det;
+        hdc += col * mH; hdw += mH;
       }
     }
   }
@@ -374,7 +400,7 @@ export class GazeRenderer {
     this.dtex = mkTex(1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     this.tex = mkTex(0);
     const U = (n) => gl.getUniformLocation(pr, n);
-    this.u = { res: U('res'), dres: U('dres'), eA: U('eA'), eB: U('eB'), eC: U('eC'), dA: U('dA'), dB: U('dB'), dC: U('dC') };
+    this.u = { res: U('res'), dres: U('dres'), eA: U('eA'), eB: U('eB'), eC: U('eC'), dA: U('dA'), dB: U('dB'), dC: U('dC'), dI: U('dI') };
     gl.uniform1i(U('tex'), 0); gl.uniform1i(U('don'), 1);
     gl.uniform2f(this.u.res, W, H); gl.uniform2f(this.u.dres, 1, 1); gl.viewport(0, 0, W, H);
     this.donor = null;
@@ -394,7 +420,7 @@ export class GazeRenderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    const A = new Float32Array(8), B = new Float32Array(8), C = new Float32Array(8), DA = new Float32Array(8), DB = new Float32Array(8), DC = new Float32Array(8);
+    const A = new Float32Array(8), B = new Float32Array(8), C = new Float32Array(8), DA = new Float32Array(8), DB = new Float32Array(8), DC = new Float32Array(8), DI = new Float32Array(8);
     if (m && step && step.w > 0.001) {
       let hd = this.donor && step.hd ? step.hd : 0;
       // si la cabeza está en otra postura que la de la referencia, uso menos la referencia (y más el modo iris)
@@ -413,11 +439,12 @@ export class GazeRenderer {
           DA.set([d.cx, d.cy, d.ax, d.ay], k * 4);
           DB.set([d.width, d.up, d.down, hd * step.w], k * 4);
           DC.set([step.mx || 0, step.my || 0, 0, 0], k * 4);
+          DI.set([d.iris ? d.iris.x : 0, d.iris ? d.iris.y : 0, d.irisR || e.irisR, 0], k * 4);
         }
       });
     }
     gl.uniform4fv(this.u.eA, A); gl.uniform4fv(this.u.eB, B); gl.uniform4fv(this.u.eC, C);
-    gl.uniform4fv(this.u.dA, DA); gl.uniform4fv(this.u.dB, DB); gl.uniform4fv(this.u.dC, DC);
+    gl.uniform4fv(this.u.dA, DA); gl.uniform4fv(this.u.dB, DB); gl.uniform4fv(this.u.dC, DC); gl.uniform4fv(this.u.dI, DI);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return this.canvas;
   }
