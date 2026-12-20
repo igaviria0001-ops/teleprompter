@@ -149,13 +149,18 @@ export function planCorrection(an, opts) {
   };
   const gx = fill((m) => gazeOf(m).x), gy = fill((m) => gazeOf(m).y);
   const blink = fill((m) => Math.max(m.eyes[0].blink, m.eyes[1].blink));
+  const open = fill((m) => (m.eyes[0].down - m.eyes[0].up + m.eyes[1].down - m.eyes[1].up) / 2);
   const hx = fill((m) => m.head.x), hy = fill((m) => m.head.y);
   // mirada suave (para los barridos de lectura) y residuo rápido (micromovimientos)
   const sx = zeroPhase(gx, 0.35), sy = zeroPhase(gy, 0.35);
   const lx = zeroPhase(gx, 0.04), ly = zeroPhase(gy, 0.04);
-  const med = (a) => { const v = Array.from(a).filter((_, i) => valid[i] && blink[i] < 0.35).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
+  // al leer hacia abajo los párpados bajan y el modelo lo confunde con medio parpadeo: comparo con lo normal de esta persona
+  const medAll = (a) => { const v = Array.from(a).filter((_, i) => valid[i]).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
+  const blinkBase = medAll(blink), openBase = Math.max(0.05, medAll(open));
+  const closed = (i) => Math.max(clamp01((blink[i] - blinkBase - 0.06) / 0.12), clamp01((0.88 - open[i] / openBase) / 0.18));
+  const med = (a) => { const v = Array.from(a).filter((_, i) => valid[i] && closed(i) < 0.5).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
   const textC = opts.calib && opts.calib.text ? opts.calib.text : { x: med(gx), y: med(gy) };
-  let camC = opts.calib && opts.calib.cam ? opts.calib.cam : { x: textC.x, y: textC.y - 0.06 };
+  let camC = opts.calib && opts.calib.cam ? opts.calib.cam : { x: textC.x, y: textC.y - 0.07 };
   camC = { x: camC.x, y: camC.y + (opts.heightOffset || 0) };
   const headBase = opts.calib && opts.calib.head ? opts.calib.head : { x: med(hx), y: med(hy) };
   // dispersión normal de lectura (para reconocer miradas a propósito)
@@ -168,7 +173,7 @@ export function planCorrection(an, opts) {
     const dt = i ? Math.max(0.01, F[i].t - F[i - 1].t) : 0.033;
     let want = valid[i] ? 1 : 0;
     // parpadeo: no tocar el párpado cerrado
-    want *= clamp01((0.5 - blink[i]) / 0.25);
+    want *= 1 - closed(i);
     // cabeza girada: apagar suave entre 0.12 y 0.22 (aprox. 15° a 27°)
     const hd = Math.max(Math.abs(hx[i] - headBase.x) / 1.0, Math.abs(hy[i] - headBase.y) / 0.8);
     want *= clamp01((0.22 - hd) / 0.1);
@@ -176,7 +181,7 @@ export function planCorrection(an, opts) {
     const off = Math.max(Math.abs(sx[i] - textC.x) / (spreadX * 2.2), Math.abs(sy[i] - textC.y) / (spreadY * 2.2));
     want *= clamp01((1.6 - off) / 0.6);
     // velocidad parecida al ojo: ~200 ms para encender o apagar
-    const rate = dt / 0.2; w += Math.max(-rate, Math.min(rate, want - w));
+    const rate = dt / (want < w ? 0.06 : 0.2); w += Math.max(-rate, Math.min(rate, want - w)); // se apaga rápido (parpadeo), vuelve suave
     if (!valid[i]) { out[i] = null; continue; }
     // objetivo: la cámara + una fracción de la lectura lenta + micromovimientos reales atenuados
     const tx = camC.x + k * (lx[i] - textC.x) + 0.35 * (gx[i] - sx[i]);
@@ -184,7 +189,7 @@ export function planCorrection(an, opts) {
     let dx = (tx - gx[i]) * S * w, dy = (ty - gy[i]) * S * w;
     const m = F[i].m;
     const irisR = (m.eyes[0].irisR + m.eyes[1].irisR) / 2;
-    const lim = irisR * 0.6; const mag = Math.hypot(dx, dy);
+    const lim = irisR * 0.85; const mag = Math.hypot(dx, dy);
     if (mag > lim) { dx *= lim / mag; dy *= lim / mag; }
     const cl = (v) => Math.max(-0.02, Math.min(0.02, v));
     out[i] = { t: F[i].t, dx, dy, w, hd: opts.hd ? 1 : 0, mx: cl(0.5 * (gx[i] - sx[i])), my: cl(0.5 * (gy[i] - sy[i])) };
@@ -209,33 +214,59 @@ uniform vec4 dB[2]; // ojo de referencia: width, up, down, peso HD (0..1)
 uniform vec4 dC[2]; // desplazamiento fino (micromovimientos), en anchos de ojo
 vec2 toEye(vec2 p, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return vec2(dot(p - A.xy, ax), dot(p - A.xy, ny)) / W; }
 vec2 fromEye(vec2 q, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return A.xy + (q.x * ax + q.y * ny) * W; }
+vec3 T(vec2 q, vec4 A, float W){ return texture2D(tex, fromEye(q, A, W) / res).rgb; }
 void main(){
   vec2 p = uv * res; vec2 off = vec2(0.);
+  float ew = 0.; vec3 ec = vec3(0.);
   float hdw = 0.; vec3 hdc = vec3(0.);
   for (int k = 0; k < 2; k++) {
     float W = eB[k].x;
     if (W < 1.) continue;
     vec2 ax = eA[k].zw; vec2 ny = vec2(-ax.y, ax.x);
     vec2 q = toEye(p, eA[k], W);
-    float a = 0.54; float b = max(0.06, (eB[k].z - eB[k].y) * 0.56);
-    float yc = (eB[k].y + eB[k].z) * 0.5;
-    float e = pow(q.x / a, 2.) + pow((q.y - yc) / b, 2.);
-    float mask = 1. - smoothstep(0.6, 1.0, e);
-    vec2 d = eC[k].zw; vec2 dest = eC[k].xy + d; float ir = eB[k].w;
-    float g = 1. - smoothstep(ir * 1.08, ir * 2.3, length(q - dest));
-    float lid = exp(-pow((q.y - eB[k].y) / (b * 0.55), 2.)) * exp(-pow(q.x / (a * 0.7), 2.));
-    vec2 dq = d * g + vec2(0., d.y * 0.45) * lid;
-    off += (dq.x * ax + dq.y * ny) * W * mask;
+    float up = eB[k].y, dn = eB[k].z, R = max(0.08, eB[k].w);
+    vec2 src = eC[k].xy, d = eC[k].zw;
+    // ---- modo iris: muevo el iris entero, relleno con blanco del ojo lo que deja libre y lo recorto con los párpados ----
+    if (length(d) > 0.0005) {
+      float px = clamp(1. - 4. * q.x * q.x, 0., 1.);
+      float yU = up * px, yD = dn * px;
+      float L = 0.;                                  // el párpado no se deforma (deformarlo dejaba manchas); el modo HD sí trae párpados abiertos
+      float yU2 = yU - L * px;
+      float lb = max(0.035, 0.22 * (dn - up)) * px;  // grosor de la línea de pestañas de arriba
+      // párpado de arriba (con sus pestañas) y la piel de encima: suben juntos; la ceja no se toca
+      if (abs(q.x) < 0.7 && q.y > yU2 - 0.45 && q.y < yU2 + lb + 0.05) {
+        float f = smoothstep(yU2 - 0.45, yU2 - 0.05, q.y) * (1. - smoothstep(yU2 + lb, yU2 + lb + 0.05, q.y)) * smoothstep(0.7, 0.45, abs(q.x));
+        off -= ny * (L * px * f) * W;
+      }
+      if (abs(q.x) < 0.5 && q.y > yU2 + 0.03 && q.y < yD + 0.01) {
+        vec2 dst = src + d;
+        // blanco del ojo en esta fila: entre los dos lados del iris original, sin salirse de la abertura
+        float yr = clamp(q.y, yU + lb * 1.2, yD - 0.03);
+        float hw = 0.5 * sqrt(clamp(1. - (yr > 0. ? yr / max(0.02, dn) : yr / min(-0.02, up)), 0., 1.)) - 0.04;
+        float xl = max(-hw, src.x - R * 1.38), xr = min(hw, src.x + R * 1.38);
+        vec3 cl = T(vec2(xl, yr), eA[k], W), cr = T(vec2(xr, yr), eA[k], W);
+        vec3 sclera = mix(cl, cr, clamp((q.x - xl) / max(0.01, xr - xl), 0., 1.));
+        float oldIris = 1. - smoothstep(R * 1.12, R * 1.32, length(q - src)); // incluye el anillo oscuro del borde del iris
+        vec3 base = mix(T(q, eA[k], W), sclera, oldIris);
+        float ai = 1. - smoothstep(R * 0.86, R * 1.06, length(q - dst));
+        // el iris se toma de donde estaba, pero nunca de debajo del párpado de abajo ni de encima del de arriba
+        vec2 s0 = q - d; float spx = clamp(1. - 4. * s0.x * s0.x, 0., 1.);
+        s0.y = clamp(s0.y, up * spx + lb * 1.2, dn * spx - 0.03);
+        vec3 iris = T(s0, eA[k], W);
+        vec3 col = mix(base, iris, ai);
+        float am = smoothstep(yU2 + lb * 0.7, yU2 + lb * 1.3, q.y) * smoothstep(yD + 0.01, yD - 0.025, q.y) * smoothstep(0.5, 0.42, abs(q.x));
+        ec += col * am; ew += am;
+      }
+    }
     // ---- HD: ojo de referencia ----
     float wd = dB[k].w; float WD = dB[k].x;
     if (wd > 0.001 && WD > 1.) {
-      float top = min(eB[k].y, dB[k].y) - 0.13, bot = max(eB[k].z, dB[k].z) + 0.05;
+      float top = min(up, dB[k].y) - 0.13, bot = max(dn, dB[k].z) + 0.05;
       float ycH = (top + bot) * 0.5, bH = max(0.12, (bot - top) * 0.5), aH = 0.62;
       float eh = pow(q.x / aH, 2.) + pow((q.y - ycH) / bH, 2.);
       float mH = (1. - smoothstep(0.45, 1.0, eh)) * wd;
       if (mH > 0.001) {
         vec2 dp = fromEye(q - dC[k].xy, dA[k], WD);
-        // igualar luz y color: anillo de piel alrededor del ojo en los dos cuadros
         vec3 sT = vec3(0.), sD = vec3(0.);
         for (int r = 0; r < 8; r++) {
           float ang = float(r) * 0.7853982;
@@ -245,14 +276,14 @@ void main(){
         }
         vec3 gc = clamp((sT + 0.02) / (sD + 0.02), 0.55, 1.8);
         float gl = clamp((dot(sT, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(sD, vec3(0.299, 0.587, 0.114)) + 0.02), 0.55, 1.8);
-        vec3 gain = mix(vec3(gl), gc, 0.45); // sobre todo luz; color solo a medias, para no teñir el iris
-        vec3 c = texture2D(don, dp / dres).rgb * gain;
-        hdc += c * mH; hdw += mH;
+        vec3 gain = mix(vec3(gl), gc, 0.45);
+        hdc += texture2D(don, dp / dres).rgb * gain * mH; hdw += mH;
       }
     }
   }
   vec3 base = texture2D(tex, (p - off) / res).rgb;
-  if (hdw > 0.) { float m = min(1., hdw); base = mix(base, hdc / hdw, m); }
+  if (ew > 0.) base = mix(base, ec / ew, min(1., ew));
+  if (hdw > 0.) base = mix(base, hdc / hdw, min(1., hdw));
   gl_FragColor = vec4(base, 1.);
 }`;
 
@@ -427,4 +458,26 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
   conv.onProgress = (p) => onProgress(p);
   await conv.execute();
   return opfs ? getFile(outName) : new File([target.buffer], outName, { type: 'video/mp4' });
+}
+
+// Para pruebas: corrige solo algunos cuadros y devuelve recortes de los ojos antes y después (data URLs).
+export async function previewFrames(file, an, planRes, idxs, { donor = null } = {}) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const vt = await input.getPrimaryVideoTrack();
+  const W = vt.displayWidth, H = vt.displayHeight; const sc = W / an.aw;
+  const R = new GazeRenderer(W, H); if (donor) R.setDonor(donor);
+  const sink = new CanvasSink(vt, { poolSize: 1 });
+  const out = [];
+  for (const i of idxs) {
+    const f = an.frames[i]; if (!f || !f.m) continue;
+    const wc = await sink.getCanvas(f.t); if (!wc) continue;
+    const e = f.m.eyes; const cx = (e[0].cx + e[1].cx) / 2 * sc, cy = (e[0].cy + e[1].cy) / 2 * sc, w = Math.abs(e[0].cx - e[1].cx) * sc;
+    const crop = (src) => { const c = document.createElement('canvas'); c.width = Math.round(w * 2); c.height = Math.round(w * 0.6); c.getContext('2d').drawImage(src, cx - w, cy - w * 0.3, w * 2, w * 0.6, 0, 0, c.width, c.height); return c; };
+    const before = crop(wc.canvas);
+    const after = crop(R.render(wc.canvas, f.m, planRes.plan[i], sc));
+    const both = document.createElement('canvas'); both.width = before.width; both.height = before.height * 2;
+    const g = both.getContext('2d'); g.drawImage(before, 0, 0); g.drawImage(after, 0, before.height);
+    out.push({ i, t: f.t, step: planRes.plan[i], png: both.toDataURL('image/png') });
+  }
+  return out;
 }

@@ -11,7 +11,7 @@ import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js'
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
 import { measureSync, lagFromSeries } from './sync.js';
-import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, donorToStore, donorFromStore, captureReference } from './gaze.js';
+import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, donorToStore, donorFromStore, captureReference } from './gaze.js';
 
 const app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1113,5 +1113,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();
