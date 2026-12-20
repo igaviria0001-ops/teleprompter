@@ -184,7 +184,30 @@ function zeroPhase(arr, alpha) {
 }
 
 // Plan de corrección por cuadro. opts: {strength 0..1, naturalness 0..0.4, calib, heightOffset}
-export function planCorrection(an, opts) {
+// Naturalidad automática: cuánto movimiento real de los ojos se conserva, medido en grados de giro del ojo.
+// La gente nota que alguien desvía la mirada a partir de ~1° (y lo nota menos si la desviación es hacia abajo);
+// los micromovimientos naturales de un ojo que mira fijo son de menos de 0,5°. Busco que lo que quede de la lectura
+// no pase de 0,4° (casi nunca: el 99% del tiempo), para que los ojos sigan vivos sin que se note que lees.
+const EYE_DEG = (30 / 12) * 57.3; // 1 ancho de ojo (≈30 mm) de corrimiento del iris ≈ 143° sobre un globo de 12 mm de radio (para ángulos chicos)
+const AUTO_TARGET_DEG = 0.4;
+export function planCorrection(an, opts = {}) {
+  if (opts.naturalness != null && opts.naturalness !== 'auto') return { ...planOnce(an, opts), naturalness: opts.naturalness };
+  const probe = 0.2;
+  const P0 = planOnce(an, { ...opts, naturalness: probe });
+  const res = [];
+  an.frames.forEach((f, i) => {
+    const p = P0.plan[i]; if (!f.m || !p || p.w < 0.95) return;
+    const g = gazeOf(f.m);
+    res.push(Math.hypot(g.x + p.dx - P0.camC.x, (g.y + p.dy - P0.camC.y) * 0.8) * EYE_DEG);
+  });
+  if (res.length < 30) return { ...P0, naturalness: probe };
+  res.sort((a, b) => a - b);
+  const p99 = res[Math.floor((res.length - 1) * 0.99)] || AUTO_TARGET_DEG;
+  const k = Math.max(0.06, Math.min(0.28, probe * (AUTO_TARGET_DEG / Math.max(0.05, p99))));
+  return { ...planOnce(an, { ...opts, naturalness: k }), naturalness: k, residualDeg: +(p99 * k / probe).toFixed(2) };
+}
+
+function planOnce(an, opts) {
   const F = an.frames; const n = F.length;
   const valid = F.map((f) => !!f.m);
   const fill = (get) => {

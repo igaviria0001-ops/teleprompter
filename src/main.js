@@ -986,7 +986,8 @@ async function viewReview(id) {
       <p class="small muted" id="donorNote" style="margin:8px 0 0"></p>
       <div class="row" style="margin-top:8px"><button class="btn small" id="refGo">${ICON.cam} Tomar referencia de mis ojos (3 s)</button></div>
       <div class="range"><label class="small muted">Fuerza: <b id="gsv">100%</b></label><span></span><input type="range" id="gs" min="0" max="100" value="100"></div>
-      <div class="range"><label class="small muted">Naturalidad (movimiento que se conserva): <b id="gnv">12%</b></label><span></span><input type="range" id="gn" min="0" max="35" value="12"></div>
+      <label class="switch" style="margin-top:6px"><span>Naturalidad automática (recomendada)</span><input type="checkbox" id="gnAuto" checked></label>
+      <div class="range" id="gnRow" style="opacity:.45"><label class="small muted">Naturalidad (movimiento que se conserva): <b id="gnv">automática</b></label><span></span><input type="range" id="gn" min="0" max="35" value="20" disabled></div>
       ${take.calib ? '' : '<div class="range"><label class="small muted">Altura de la mirada (modo iris): <b id="ghv">0</b></label><span></span><input type="range" id="gh" min="-6" max="6" value="0"></div>'}
       <label class="switch" style="margin-top:6px"><span>Corregir también la sincronía de voz y boca</span><input type="checkbox" id="gsync" checked></label>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="gazeGo">Corregir mirada</button>${take.corrected ? '<button class="btn" id="cmp">Ver el original</button>' : ''}</div>
@@ -1066,7 +1067,9 @@ async function viewReview(id) {
     setTimeout(() => go('#/toma/' + t2.id), 50); return f2; }); };
   // ----- mirada -----
   const sl = (id, out, f) => { const el = $('#' + id); if (el) el.oninput = () => { $('#' + out).textContent = f(+el.value); }; };
-  sl('gs', 'gsv', (v) => v + '%'); sl('gn', 'gnv', (v) => v + '%'); sl('gh', 'ghv', (v) => (v > 0 ? '+' : '') + v);
+  sl('gs', 'gsv', (v) => v + '%'); sl('gn', 'gnv', (v) => v + '%');
+  const gnAuto = $('#gnAuto');
+  if (gnAuto) gnAuto.onchange = () => { const on = gnAuto.checked; $('#gn').disabled = on; $('#gnRow').style.opacity = on ? '.45' : '1'; $('#gnv').textContent = on ? 'automática' : $('#gn').value + '%'; }; sl('gh', 'ghv', (v) => (v > 0 ? '+' : '') + v);
   let gmode = 'hd';
   $$('#gm button').forEach((b) => b.onclick = () => { gmode = b.dataset.v; $$('#gm button').forEach((x) => x.classList.toggle('on', x === b)); });
   let donor = null;
@@ -1092,9 +1095,10 @@ async function viewReview(id) {
       idb.put('blobs', analysis, 'an-' + take.id).catch(() => {});
     }
     const useHd = gmode === 'hd';
-    const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0, hd: useHd });
+    const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: $('#gnAuto') && $('#gnAuto').checked ? 'auto' : +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0, hd: useHd });
     if (planRes.coverage < 0.3) throw new Error('Casi no encontré tu cara en el video; la corrección no serviría.');
     let d = null, notes = [];
+    if (planRes.residualDeg != null) notes.push(`Naturalidad automática: ${Math.round(planRes.naturalness * 100)}%, así lo que queda de tu lectura no pasa de ${String(planRes.residualDeg).replace('.', ',')}° y no se nota.`);
     if (useHd) {
       d = donor || await pickDonorFromVideo(file, analysis, planRes).catch(() => null);
       if (!d) { notes.push('No encontré un momento en que miraras al lente, así que usé el modo iris. Para el modo HD, toca "Tomar referencia de mis ojos".'); planRes.plan.forEach((x) => { if (x) x.hd = 0; }); }
