@@ -1233,7 +1233,17 @@ async function viewRepair() {
   await loadSettings();
   if (!(await idb.get('kv', 'welcomed').catch(() => true)) && !location.hash.replace(/^#\/?/, '')) location.hash = '#/bienvenida';
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+      // buscar versión nueva al abrir y cada vez que vuelves a la app
+      const check = () => reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+      setInterval(check, 30 * 60 * 1000);
+    }).catch(() => {});
+    // llegó una versión nueva: recargo solo si no estás grabando ni procesando un video
+    let hadController = !!navigator.serviceWorker.controller, pendingReload = false;
+    const busy = () => !!document.querySelector('.overlay') || !!document.querySelector('#recBtn.on') || (window.__P && window.__P.running);
+    const tryReload = () => { if (!pendingReload) return; if (busy()) return setTimeout(tryReload, 5000); location.reload(); };
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (!hadController) { hadController = true; return; } pendingReload = true; tryReload(); });
     navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && typeof e.data.go === 'string' && /^#\/[\w/-]*$/.test(e.data.go)) location.hash = e.data.go; });
   }
   route();

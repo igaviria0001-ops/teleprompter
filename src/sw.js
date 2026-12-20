@@ -11,7 +11,8 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(caches.open('assets').then(async (c) => { const hit = await c.match(e.request); if (hit) return hit; const r = await fetch(e.request); if (r.ok) c.put(e.request, r.clone()); return r; }));
     return;
   }
-  e.respondWith(fetch(e.request).then((r) => { if (r.ok) caches.open('shell-' + VERSION).then((c) => c.put(e.request, r.clone())); return r; }).catch(() => caches.match(e.request).then((m) => m || caches.match('index.html'))));
+  // la app misma: siempre pregunto al servidor si hay versión nueva (sin esperar la caché del navegador); sin internet, la guardada
+  e.respondWith(fetch(e.request, { cache: 'no-cache' }).then((r) => { if (r.ok) caches.open('shell-' + VERSION).then((c) => c.put(e.request, r.clone())); return r; }).catch(() => caches.match(e.request).then((m) => m || caches.match('index.html'))));
 });
 
 // Aviso de trabajo terminado: abre la app (o la trae al frente) en la pantalla del video.
