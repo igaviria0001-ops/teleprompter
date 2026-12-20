@@ -133,18 +133,35 @@ function speechAxis(segments) {
 
 // Completa el inicio de cada palabra del guion: anclas + reparto por sílabas en el tiempo hablado.
 // Devuelve {start: Float64Array(words+1), confidence: Float32Array(words)}
-export function buildTimeMap(parsed, unitTimes, segments, duration) {
+// lyricStart (opcional): segundo en que empieza la letra (lo que haya antes es intro, ruido o música).
+export function buildTimeMap(parsed, unitTimes, segments, duration, { lyricStart = null } = {}) {
   const { words, units } = parsed;
   const W = words.length;
   const anchorT = new Array(W).fill(null);
   const conf = new Float32Array(W);
-  units.forEach((u, k) => { const r = unitTimes[k]; if (r && r.matched && anchorT[u.wi] == null) { anchorT[u.wi] = r.t; conf[u.wi] = r.sim || 1; } });
-  const segs = segments && segments.length ? segments : [{ start: 0, end: duration }];
+  units.forEach((u, k) => { const r = unitTimes[k]; if (r && r.matched && anchorT[u.wi] == null && (lyricStart == null || r.t >= lyricStart - 0.05)) { anchorT[u.wi] = r.t; conf[u.wi] = r.sim || 1; } });
+  let segs = segments && segments.length ? segments : [{ start: 0, end: duration }];
+  if (lyricStart != null) {
+    // la intro no cuenta como parte hablada
+    segs = segs.filter((g) => g.end > lyricStart + 0.05).map((g) => ({ start: Math.max(g.start, lyricStart), end: g.end }));
+    if (!segs.length || segs[0].start > lyricStart + 0.01) segs.unshift({ start: lyricStart, end: Math.min(lyricStart + 0.3, segs.length ? segs[0].start : duration) });
+  }
   const ax = speechAxis(segs);
   const weight = words.map((w) => w.syl + 0.6);
   const sv = new Float64Array(W + 1);
   // anclas en eje hablado
-  const anchors = [{ i: 0, s: ax.toS(segs[0].start) }];
+  let s0 = ax.toS(segs[0].start);
+  const firstA = anchorT.findIndex((x) => x != null);
+  if (lyricStart == null && firstA > 0) {
+    // las primeras palabras no se reconocieron: en vez de pegarlas al primer sonido (que puede ser una intro),
+    // las pongo justo antes de la primera reconocida, a tu velocidad
+    let lastA = -1; for (let i = W - 1; i >= 0; i--) if (anchorT[i] != null) { lastA = i; break; }
+    let wSpan = 0; for (let i = firstA; i < lastA; i++) wSpan += weight[i];
+    const spw = lastA > firstA && wSpan > 0 ? Math.max(0.08, Math.min(0.5, (ax.toS(anchorT[lastA]) - ax.toS(anchorT[firstA])) / wSpan)) : 0.22;
+    let wBefore = 0; for (let i = 0; i < firstA; i++) wBefore += weight[i];
+    s0 = Math.max(s0, ax.toS(anchorT[firstA]) - wBefore * spw);
+  }
+  const anchors = [{ i: 0, s: s0 }];
   for (let i = 0; i < W; i++) if (anchorT[i] != null) anchors.push({ i, s: ax.toS(anchorT[i]) });
   anchors.push({ i: W, s: ax.total });
   // ordenar y quitar duplicados/no crecientes

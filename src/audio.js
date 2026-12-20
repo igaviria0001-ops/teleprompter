@@ -108,3 +108,43 @@ export function toMono16k(channels, sr, target = 16000) {
   }
   return out;
 }
+
+// Dónde empieza la voz (habla o canto) aunque antes haya música, ruido o una intro. No depende del idioma:
+// la voz sube y baja muchas veces por segundo (sílabas) en la banda de la voz; la música de fondo es más pareja.
+export function vocalOnset(pcm, sampleRate = 16000, segments = null) {
+  const hop = Math.round(sampleRate * 0.01);
+  const n = Math.floor(pcm.length / hop);
+  if (n < 100) return segments && segments[0] ? segments[0].start : 0;
+  // banda de la voz (aprox. 250–3800 Hz) con dos filtros simples
+  const aLo = Math.exp(-2 * Math.PI * 250 / sampleRate), aHi = Math.exp(-2 * Math.PI * 3800 / sampleRate);
+  let lo = 0, hi = 0; const E = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    let acc = 0; const o = f * hop;
+    for (let i = 0; i < hop; i++) { const x = pcm[o + i]; hi = aHi * hi + (1 - aHi) * x; lo = aLo * lo + (1 - aLo) * x; const b = hi - lo; acc += b * b; }
+    E[f] = 10 * Math.log10(acc / hop + 1e-10);
+  }
+  const sorted = Float32Array.from(E).sort(); const floor = sorted[Math.floor(n * 0.1)], top = sorted[Math.floor(n * 0.97)];
+  const loud = floor + (top - floor) * 0.35;
+  // en ventanas de 0,6 s: cuánto varía la energía (sílabas) y si hay sonido de verdad
+  const W = 60; const score = new Float32Array(n);
+  for (let f = 0; f + W < n; f += 5) {
+    let m = 0, c = 0; for (let k = f; k < f + W; k++) { m += E[k]; if (E[k] > loud) c++; } m /= W;
+    let v = 0; let cross = 0; for (let k = f; k < f + W; k++) { v += (E[k] - m) ** 2; if (k > f && (E[k] - m) * (E[k - 1] - m) < 0) cross++; } v = Math.sqrt(v / W);
+    // voz: varía de 5 a 15 dB y cruza su media unas 4 a 12 veces en 0,6 s
+    const syl = cross >= 4 && cross <= 16 ? 1 : 0.4;
+    score[f] = (c / W > 0.35 ? 1 : 0) * Math.min(1, Math.max(0, (v - 3.5) / 4)) * syl;
+  }
+  // el primer tramo de 1 s donde casi todo parece voz
+  for (let f = 0; f + 100 < n; f += 5) {
+    let s = 0, k = 0; for (let g = f; g < f + 100; g += 5) { s += score[g]; k++; }
+    if (s / k > 0.55) {
+      // retrocedo hasta el comienzo del sonido
+      let st = f; while (st > 0 && E[st - 1] > loud - 6 && f - st < 15) st--;
+      let t = st * 0.01;
+      // si hay un tramo hablado que empieza justo ahí cerca, me pego a su comienzo (más preciso)
+      if (segments) { const g = segments.find((x) => x.start >= t - 0.3 && x.start <= t + 1.0); if (g) t = g.start; }
+      return t;
+    }
+  }
+  return segments && segments[0] ? segments[0].start : 0;
+}

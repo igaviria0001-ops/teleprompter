@@ -6,7 +6,7 @@ import { MicGraph } from './audio.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
 import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio, cleanStart } from './exporter.js';
 import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
-import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
+import { GuidePlayer, analyzeGuide, audioOnlyBlob, rebuildGuideMap } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
@@ -49,7 +49,7 @@ const ICON = {
 const DEFAULTS = {
   fontSize: 44, colWidth: 74, lineHeight: 1.35, cuePos: 20, mirrorX: false, mirrorY: false, align: 'left',
   wpm: 140, pauseOnSilence: true, mode: 'voz', showCamera: true, quality: 'equilibrada', countdown: 3, facing: 'user',
-  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true, avShift: -0.08,
+  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true, avShift: -0.08, guideSkipIntro: false,
 };
 let settings = { ...DEFAULTS };
 async function loadSettings() {
@@ -365,7 +365,7 @@ async function viewEditor(id) {
   $('#clean').onclick = () => { ta.value = cleanPastedText(ta.value, { dropStageDirections: confirm('¿Quitar también las acotaciones entre paréntesis?') }); schedule(); toast('Texto limpio'); };
   $$('#marks [data-m]').forEach((b) => b.onclick = () => { insertAt(ta, ' ' + b.dataset.m + ' '); schedule(); });
   ta.addEventListener('blur', persistNow);
-  cleanup = persistNow;
+  cleanup = async () => { try { stopAu(); } catch (e) { /* nada */ } await persistNow(); };
 
   // ritmo
   const renderRhythm = () => {
@@ -404,7 +404,8 @@ async function viewEditor(id) {
       <div class="row" style="margin-top:8px">
         <button class="btn small primary" id="galign">${gm ? 'Volver a sacar los tiempos' : 'Sacar los tiempos de la letra'}</button>
         ${gm ? '<button class="btn small" id="gkaraoke">Escuchar con la letra</button>' : ''}
-      </div>`;
+      </div>
+      ${gm && gm.unitTimes ? lyricStartBox(gm) : gm ? '<p class="small muted">Vuelve a sacar los tiempos para poder ajustar dónde empieza la letra.</p>' : ''}`;
     const st = $('#gstate');
     if (gm) {
       const pct = Math.round(gm.coverage * 100);
@@ -428,7 +429,32 @@ async function viewEditor(id) {
       renderGuide(b);
     };
     const k = $('#gkaraoke'); if (k) k.onclick = async () => { await persistNow(); settings.mode = 'guia'; saveSettings(); go('#/prompter/' + s.id); };
+    // inicio de la letra: ajustar, escuchar y marcar al oído
+    if (gm && gm.unitTimes) {
+      const setStart = async (t) => {
+        t = Math.max(0, Math.min((gm.duration || 0) - 0.5, t));
+        const parsed = parseScript(s.text, s.lang);
+        s.guideMap = rebuildGuideMap(parsed, gm, t); await saveScript(s); stopAu(); renderGuide(blob);
+      };
+      const cur = () => (s.guideMap.lyricStart ?? s.guideMap.start[0]);
+      $$('[data-nudge]').forEach((b) => { b.onclick = () => setStart(cur() + Number(b.dataset.nudge)); });
+      const rs = $('#greset'); if (rs) rs.onclick = () => setStart(gm.autoStart ?? gm.start[0]);
+      const getAu = async () => { if (!guideAu) { const b = blob || await idb.get('blobs', 'guide-' + s.id); guideAu = new Audio(URL.createObjectURL(b)); } return guideAu; };
+      $('#glisten').onclick = async () => {
+        const a = await getAu(); clearTimeout(guideStopT); a.currentTime = Math.max(0, cur() - 2); a.play();
+        guideStopT = setTimeout(() => a.pause(), 5000); toast('Suenan 2 s antes y 3 s después del inicio', 2500);
+      };
+      const mk = $('#gmark');
+      mk.onclick = async () => {
+        const a = await getAu();
+        if (mk.dataset.on) { const t = a.currentTime - 0.2; a.pause(); delete mk.dataset.on; return setStart(t); }
+        clearTimeout(guideStopT); a.currentTime = Math.max(0, cur() - 8); a.play();
+        mk.dataset.on = '1'; mk.textContent = 'Toca justo cuando empiece'; mk.classList.add('primary');
+      };
+    }
   };
+  let guideAu = null, guideStopT = 0;
+  const stopAu = () => { clearTimeout(guideStopT); if (guideAu) guideAu.pause(); };
   renderGuide(guideBlob);
 
   const launch = async (rec) => {
@@ -538,7 +564,7 @@ async function viewPrompter(id, recordMode) {
     guide = new GuidePlayer(ctx);
     await guide.load(guideBlob);
     guide.setVolume(settings.guideVolume);
-    P.guide = guide; P.guideFollow = settings.guideFollow;
+    P.guide = guide; P.guideFollow = settings.guideFollow; P.guideMap = guideMap ? guideMap.start : null;
   }
 
   async function startVoice() {
@@ -667,6 +693,7 @@ async function viewPrompter(id, recordMode) {
         ${guideBlob ? `<div class="sec">Audio de guía</div>
           ${rangeRow('guideVolume', 'Volumen de la guía', 0, 1, 0.05, '')}
           ${switchRow('guideFollow', 'En modo voz, la guía me sigue y me espera', settings.guideFollow)}
+          ${switchRow('guideSkipIntro', 'Saltar la intro de la guía (empezar 2 s antes de la letra)', settings.guideSkipIntro)}
           ${switchRow('guideMix', 'Que la guía también quede en el video', settings.guideMix)}
           <p class="small muted">Usa audífonos para que el micrófono no oiga la guía.</p>` : ''}
         <div class="row" style="margin-top:14px"><button class="btn grow" id="sclose">Listo</button></div>`;
@@ -829,6 +856,21 @@ function mediaError(e) {
   return 'No pude abrir la cámara o el micrófono: ' + (e && e.message || e);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const fmtSecs = (t) => { const m = Math.floor(t / 60), x = t - m * 60; return m + ':' + x.toFixed(1).padStart(4, '0').replace('.', ','); };
+function lyricStartBox(gm) {
+  const cur = gm.lyricStart ?? gm.start[0];
+  const auto = gm.autoStart ?? gm.start[0];
+  const manual = Math.abs(cur - auto) > 0.05;
+  const chips = [-1, -0.2, 0.2, 1].map((d) => '<button class="chip" data-nudge="' + d + '">' + (d > 0 ? '+' : '−') + String(Math.abs(d)).replace('.', ',') + ' s</button>').join('');
+  return '<div class="lyric-start" id="gstart">'
+    + '<label class="f">¿Dónde empieza la letra?</label>'
+    + '<p class="small muted" style="margin:0 0 8px">Lo de antes (intro, música o ruido) suena sin mover el texto. Si no quedó justo, ajústalo aquí.</p>'
+    + '<div class="row"><b class="ls-time" id="gst">' + fmtSecs(cur) + '</b>' + (manual ? '<span class="pill">ajustado a mano</span>' : '<span class="pill teal">detectado</span>') + '</div>'
+    + '<div class="chips" style="margin-top:8px">' + chips + '</div>'
+    + '<div class="row" style="margin-top:8px"><button class="btn small" id="glisten">▶ Escuchar desde ahí</button><button class="btn small" id="gmark">Marcar al oírla</button>'
+    + (manual ? '<button class="btn small ghost" id="greset">Volver a lo detectado</button>' : '') + '</div></div>';
+}
+
 
 function overlay(title, text) {
   const el = document.createElement('div'); el.className = 'overlay';

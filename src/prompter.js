@@ -90,7 +90,15 @@ export class Prompter {
   start() {
     this.running = true; this.waiting = false;
     if (!this.runStart) this.runStart = performance.now();
-    if (this.mode === 'guia' && this.guide) { this.guide.seek(this.t); this.guide.play(); }
+    if (this.mode === 'guia' && this.guide) {
+      const skip = this.opts.settings && this.opts.settings.guideSkipIntro;
+      this.guide.seek(this.p < 0.5 ? (skip ? Math.max(0, this.lyricStart() - 2) : 0) : this.t); this.guide.play();
+    }
+    if (this.mode === 'voz' && this.guide && this.guideFollow) {
+      const skip = this.opts.settings && this.opts.settings.guideSkipIntro;
+      const from = this.p < 0.5 ? (skip ? Math.max(0, this.lyricStart() - 2) : 0) : Math.max(0, this.guideTimeAt(this.p) - 1);
+      this.voiceAt = null; this.voiceTarget = null; this.guideWait = false; this.guide.seek(from); this.guide.play();
+    }
   }
   pause() { this.running = false; if (this.guide) this.guide.pause(); }
   toggle() { this.running ? this.pause() : this.start(); }
@@ -140,6 +148,42 @@ export class Prompter {
     return s;
   }
 
+  // Tiempo de la guía en que empieza la letra (lo de antes es intro, música o ruido)
+  lyricStart() { const g = this.guideMap; return g && g.length ? g[0] : 0; }
+  // Tiempo de la guía que corresponde a la palabra donde vas
+  guideTimeAt(p) { return this.guideMap ? timeAtPos(this.guideMap, p) : timeAtPos(this.ref, p); }
+
+  // La guía te sigue sin trabarse:
+  //  · la intro y los tramos sin letra (música, pausas propias del audio) suenan solos, sin esperarte;
+  //  · si te callas, la guía no se adelanta a lo que aún no has dicho: llega hasta tu siguiente palabra y te espera;
+  //  · si empiezas antes de que la guía llegue a la letra (o vas más adelante), la guía salta a donde vas;
+  //  · al retomar, sigue desde donde vas, no desde donde se quedó.
+  followGuide(now, vad, silentMs) {
+    const g = this.guide; const G = this.guideMap;
+    const userT = this.guideTimeAt(this.p);
+    const k = Math.min(this.words.length, Math.ceil(this.p - 0.05));
+    const nextWordT = G ? G[Math.min(k, G.length - 1)] : userT;
+    const ls = this.lyricStart();
+    const talking = vad ? !(silentMs > 600) : true;
+    const gt = g.time;
+    if (talking && (this.voiceAt || (!this.matcher && !this.introHold))) {
+      // hablas: la guía va contigo
+      this.guideWait = false;
+      if (g.paused) { g.seek(userT); g.play(); }
+      const diff = gt - userT;
+      if (Math.abs(diff) > 2) g.seek(userT);
+      else g.rate = Math.max(0.9, Math.min(1.1, 1 - diff * 0.12));
+      return;
+    }
+    g.rate = 1;
+    // en silencio (o antes de que hayas dicho algo): puede sonar hasta tu siguiente palabra, más un margen
+    const grace = this.p < 0.5 ? 2.0 : 0.6;   // al inicio te doy más tiempo para entrar con la guía
+    const limit = Math.max(ls, nextWordT) + grace;
+    if (this.guideWait) return; // ya llegó hasta tu siguiente palabra: te espera quieta hasta que hables
+    if (gt < limit) { if (g.paused && this.running) { if (gt < userT - 3) g.seek(Math.max(0, userT - 3)); g.play(); } }
+    else { g.pause(); g.seek(Math.max(0, nextWordT - 0.4)); this.guideWait = true; }
+  }
+
   frame(now) {
     const dt = this.lastNow ? Math.min(0.1, (now - this.lastNow) / 1000) : 0; this.lastNow = now;
     const ref = this.ref; const W = this.words.length;
@@ -153,11 +197,16 @@ export class Prompter {
         status = 'En espera: toca o sigue hablando';
         if (vad && speaking && this.everSpoke && this.waitSince && now - this.waitSince > 400) this.waiting = false;
       } else if (this.mode === 'guia' && this.guide) {
-        this.t = this.guide.time; status = 'Siguiendo la guía';
+        const gt = this.guide.time; this.t = gt;
+        const ls = this.lyricStart();
+        status = gt < ls - 0.15 ? 'La letra empieza en ' + Math.ceil(ls - gt) + ' s' : 'Siguiendo la guía';
       } else if (this.mode === 'manual') {
         status = 'Manual';
       } else if (this.mode === 'voz') {
         const gate = this.opts.settings.pauseOnSilence !== false;
+        // con audio de guía: mientras suena la intro (antes de la primera palabra), el texto espera y cuenta
+        const ls = this.guide && this.guideFollow ? this.lyricStart() : 0;
+        this.introHold = !!(this.guide && this.guideFollow && !this.guide.paused && this.guide.time < ls - 0.15 && this.p < 0.5 && !this.voiceAt);
         const off = this.matcher && this.matcher.offScriptSince && now - this.matcher.offScriptSince > 1400 && speaking;
         const silent = gate && vad && silentMs > 450;
         // registro de silencios (para medir tu velocidad sin contar pausas)
@@ -166,7 +215,8 @@ export class Prompter {
         if (!silent && L.length && L[L.length - 1][1] == null) L[L.length - 1][1] = now;
         if (L.length > 30) L.shift();
         let r = this.adaptRate * this.speedMul;
-        if (silent) { r = 0; status = this.everSpoke ? 'Pausa: te espero' : 'Empieza a leer cuando quieras'; }
+        if (this.introHold) { r = 0; status = 'Intro: la letra empieza en ' + Math.ceil(ls - this.guide.time) + ' s'; }
+        else if (silent) { r = 0; status = this.guideWait ? 'La guía te espera: sigue cuando quieras' : (this.guide && this.guideFollow && this.p < 0.5 && !this.guide.paused && this.guide.time >= this.lyricStart() - 0.15) ? '¡Entra! La letra ya empezó' : this.everSpoke ? 'Pausa: te espero' : (this.guide && this.guideFollow ? 'Empieza cuando quieras: la guía te sigue' : 'Empieza a leer cuando quieras'); }
         else if (off) { r = 0; status = 'Improvisando: te espero'; }
         else status = this.matcher ? 'Siguiendo tu voz' : 'Siguiendo tu voz (sin reconocedor: por silencio)';
         if (this.voiceTarget != null) {
@@ -197,15 +247,7 @@ export class Prompter {
         else { this.t += dt * this.speedMul; status = this.mode === 'mapa' ? 'Ritmo aprendido' : 'Ritmo con marcas'; }
       }
       // guía siguiendo tu voz
-      if (this.guide && this.mode === 'voz' && this.guideFollow) {
-        const diff = this.guide.time - this.t;
-        if (vad && silentMs > 600) { if (!this.guide.paused) this.guide.pause(); }
-        else {
-          if (this.guide.paused) { this.guide.seek(this.t); this.guide.play(); }
-          if (Math.abs(diff) > 2.5) this.guide.seek(this.t);
-          else this.guide.rate = Math.max(0.9, Math.min(1.1, 1 - diff * 0.12));
-        }
-      }
+      if (this.guide && this.mode === 'voz' && this.guideFollow) this.followGuide(now, vad, silentMs);
     } else if (!this.running) status = this.p >= W ? 'Fin' : 'En pausa · toca para seguir';
     if (this.dragging) status = 'Moviendo';
     const maxT = ref[W];

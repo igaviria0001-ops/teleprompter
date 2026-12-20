@@ -1,6 +1,6 @@
 // Audio de guía: importar cualquier archivo con sonido, escucharlo sin grabarlo y sacar los tiempos de la letra.
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, BufferTarget, AudioBufferSink } from 'mediabunny';
-import { speechSegments } from './audio.js';
+import { speechSegments, vocalOnset } from './audio.js';
 import { alignOffline, buildTimeMap } from './align.js';
 import { grammarFor } from './script.js';
 import { getModel, recognizeOffline, modelAvailable } from './voice.js';
@@ -78,14 +78,29 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
     } catch (e) { console.warn('reconocimiento falló', e); }
   }
   onStatus('Calculando los tiempos de cada palabra…', 0.95);
-  const map = buildTimeMap(parsed, unitTimes, segments, duration);
+  // dónde empieza la letra: con el reconocedor, la primera palabra reconocida; si no, donde empieza la voz
+  let detectedStart = null;
+  if (method === 'voz') {
+    const first = parsed.units.findIndex((u, k) => unitTimes[k] && unitTimes[k].matched);
+    if (first < 0) method = 'silabas';
+  }
+  const map0 = buildTimeMap(parsed, unitTimes, segments, duration, method === 'voz' ? {} : { lyricStart: (detectedStart = vocalOnset(pcm, 16000, segments)) });
+  const map = map0;
   const matchedWords = new Set(); parsed.units.forEach((u, k) => { if (unitTimes[k] && unitTimes[k].matched) matchedWords.add(u.wi); });
   const coverage = parsed.words.length ? matchedWords.size / parsed.words.length : 0;
   onStatus('Listo', 1);
   return {
     start: Array.from(map.start), confidence: Array.from(map.confidence), duration, method, coverage,
     segments, recognizedCount: recognized.length,
+    unitTimes: unitTimes.map((u) => (u && u.matched ? { t: +u.t.toFixed(3), matched: true, sim: u.sim } : { matched: false })),
+    lyricStart: map.start[0], autoStart: map.start[0], detectedStart,
   };
+}
+
+// Vuelve a calcular los tiempos con un inicio de la letra elegido a mano (sin volver a escuchar el audio).
+export function rebuildGuideMap(parsed, gm, lyricStart) {
+  const map = buildTimeMap(parsed, gm.unitTimes || [], gm.segments || [], gm.duration, { lyricStart });
+  return { ...gm, start: Array.from(map.start), confidence: Array.from(map.confidence), lyricStart };
 }
 
 // Reproductor de la guía: suena por la salida del equipo; solo entra al video si se pide.
