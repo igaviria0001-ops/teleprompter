@@ -159,7 +159,7 @@ input[type=range] { width: 100%; accent-color: var(--amber); }
 /* ---------- capas ---------- */
 .overlay { position: fixed; inset: 0; background: rgba(8, 7, 9, .78); backdrop-filter: blur(8px); display: grid; place-items: center; z-index: 50; padding: 24px; animation: fade .2s; }
 @keyframes fade { from { opacity: 0; } }
-.overlay .box { background: linear-gradient(180deg, var(--bg3), var(--bg2)); border: 1px solid var(--line2); border-radius: 24px; padding: 24px; width: min(440px, 100%); text-align: center; box-shadow: 0 40px 80px -30px #000; }
+.overlay .box { position: relative; background: linear-gradient(180deg, var(--bg3), var(--bg2)); border: 1px solid var(--line2); border-radius: 24px; padding: 24px; width: min(440px, 100%); text-align: center; box-shadow: 0 40px 80px -30px #000; }
 .overlay .box h3 { font: 600 22px/1.2 var(--serif); margin: 0 0 6px; }
 .overlay .box p { color: var(--muted); }
 .overlay .box ol { text-align: left; color: var(--ink); padding-left: 22px; line-height: 1.6; }
@@ -266,3 +266,5 @@ ol.steps b { color: var(--amber); }
 .kcount b { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font: 800 20px/1 var(--sans); color: #1a1206; background: conic-gradient(var(--amber) calc(var(--k, 1) * 360deg), rgba(255, 181, 71, .25) 0); }
 .kcount.go b { animation: kpulse .5s ease-in-out infinite alternate; }
 @keyframes kpulse { to { transform: scale(1.12); } }
+.overlay .ov-x { position: absolute; top: 12px; right: 12px; width: 40px; height: 40px; border-radius: 14px; display: grid; place-items: center; color: var(--text, #fbf7f1); background: rgba(255, 255, 255, .06); border: 1px solid var(--line2, rgba(255,255,255,.12)); }
+.overlay .ov-x:active { transform: scale(.92); }

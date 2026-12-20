@@ -1,6 +1,7 @@
 // Corrección de mirada: MediaPipe ubica iris y párpados; WebGL mueve solo el iris (y un poco el párpado) hacia la cámara.
+import { onCancel, checkCancel } from './cancel.js';
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, CanvasSink } from 'mediabunny';
-import { newFile, getFile, canWritable } from './storage.js';
+import { newFile, getFile, canWritable, removeFile } from './storage.js';
 import { ensureAac } from './recorder.js';
 import { cleanStart } from './exporter.js';
 
@@ -46,6 +47,7 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
     const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
     const frames = []; let found = 0, tried = 0, retry = false;
     for await (const wc of sink.canvases(undefined, end)) {
+      checkCancel();
       let m = null;
       try {
         let src = wc.canvas;
@@ -502,7 +504,10 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
     audio: Math.abs(avShift) >= 0.01 ? { codec: 'aac', bitrate: 128000, forceTranscode: true, process: (smp) => { const t = smp.timestamp + avShift; if (t < 0) { smp.close(); return null; } smp.setTimestamp(t); return smp; } } : { codec: 'aac' },
   });
   conv.onProgress = (p) => onProgress(p);
-  await conv.execute();
+  const off = onCancel(() => conv.cancel());
+  try { await conv.execute(); }
+  catch (e) { if (opfs) removeFile(outName).catch(() => {}); throw e; }
+  finally { off(); }
   return opfs ? getFile(outName) : new File([target.buffer], outName, { type: 'video/mp4' });
 }
 

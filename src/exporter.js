@@ -1,4 +1,5 @@
 // Exportación: MP4 normal con duración correcta, compresión a un peso, partes, solo audio, compartir.
+import { onCancel, checkCancel } from './cancel.js';
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, AudioSampleSink, EncodedPacketSink, CanvasSink } from 'mediabunny';
 import { newFile, getFile, removeFile, canWritable } from './storage.js';
 import { ensureAac } from './recorder.js';
@@ -35,7 +36,10 @@ async function run(inputFile, outName, opts, onProgress, { audioOnly = false } =
   const conv = await Conversion.init({ input, output, showWarnings: false, ...opts });
   if (!conv.isValid) throw new Error('No se pudo convertir: ' + conv.discardedTracks.map((d) => d.reason).join(', '));
   if (onProgress) conv.onProgress = (p) => onProgress(p);
-  await conv.execute();
+  const off = onCancel(() => conv.cancel());
+  try { await conv.execute(); }
+  catch (e) { if (t.opfs) removeFile(t.name).catch(() => {}); throw e; }
+  finally { off(); }
   return readTarget(t, audioOnly ? 'audio/mp4' : 'video/mp4');
 }
 
@@ -182,6 +186,7 @@ export async function audioEnvelope(file, hop = 0.01) {
   const sink = new AudioSampleSink(at);
   const env = []; let t0 = null;
   for await (const s of sink.samples()) {
+    checkCancel();
     const sr = s.sampleRate, n = s.numberOfFrames;
     const buf = new Float32Array(n); s.copyTo(buf, { planeIndex: 0, format: 'f32-planar' });
     if (t0 === null) t0 = s.timestamp;

@@ -9,6 +9,7 @@ import { Prompter } from './prompter.js';
 import { MicGraph, syllableNuclei, vocalOnset, speechSegments } from './audio.js';
 import { karaokeTimes, lineTempos } from './karaoke.js';
 import { beginJob, notifyDone, notificationsOn } from './background.js';
+import { newToken, clearToken, cancelToken, isCancelled } from './cancel.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
 import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio, cleanStart } from './exporter.js';
 import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
@@ -921,10 +922,11 @@ function lyricStartBox(gm) {
 }
 
 
-function overlay(title, text) {
+function overlay(title, text, { onCancel = null } = {}) {
   const el = document.createElement('div'); el.className = 'overlay';
-  el.innerHTML = `<div class="box"><div class="spinner"></div><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
+  el.innerHTML = `<div class="box">${onCancel ? `<button class="ov-x" aria-label="Cancelar"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>` : ''}<div class="spinner"></div><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
   document.body.appendChild(el);
+  if (onCancel) el.querySelector('.ov-x').onclick = () => { el.remove(); onCancel(); };
   return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, note: (t) => { const n = document.createElement('p'); n.className = 'small muted'; n.style.marginTop = '12px'; n.textContent = t; el.querySelector('.box').appendChild(n); }, close: () => el.remove() };
 }
 
@@ -999,16 +1001,24 @@ async function viewReview(id) {
   const out = $('#outBox');
   const job = async (label, fn) => {
     const bg = beginJob(label.replace(/…$/, ''));
-    const ov = overlay(label, 'Lo hago aquí mismo en tu equipo, sin subir nada.');
+    let ended = false; const endBg = () => { if (!ended) { ended = true; bg.end(); } };
+    const token = newToken();
+    const ov = overlay(label, 'Lo hago aquí mismo en tu equipo, sin subir nada.', { onCancel: () => { cancelToken(token); endBg(); toast('Cancelado'); } });
     ov.note('Puedes salir de la app: sigo trabajando' + ('Notification' in window && Notification.permission !== 'denied' ? ' y te aviso con una notificación cuando termine.' : '.') + ' Solo no la cierres desde las apps recientes.');
     try {
       const res = await fn((p) => { ov.progress(p); bg.progress(p); }, (t) => ov.text(t));
-      ov.close(); bg.end();
+      clearToken(token);
+      if (token.cancelled) return;
+      ov.close(); endBg();
       setTimeout(() => notifyDone('Listo: ' + label.replace(/…$/, '').toLowerCase().replace(/^\w/, (c) => c.toUpperCase()), 'Toca para ver el video.', location.hash), 200);
       const files = Array.isArray(res) ? res : [res.file || res];
       out.innerHTML = files.map((f, i) => `<div class="item" style="margin-bottom:6px"><div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${fmtSize(f.size)}</div></div><button class="btn small primary" data-i="${i}">Guardar</button></div>`).join('');
       $$('[data-i]', out).forEach((b) => b.onclick = () => shareOrDownload(files[+b.dataset.i]));
-    } catch (e) { ov.close(); bg.end(); console.error(e); toast(e.message || String(e), 6000); notifyDone('No pude terminar', e.message || String(e), location.hash); }
+    } catch (e) {
+      clearToken(token); ov.close(); endBg();
+      if (token.cancelled || isCancelled(e)) return; // lo cancelaste: no hay nada que avisar
+      console.error(e); toast(e.message || String(e), 6000); notifyDone('No pude terminar', e.message || String(e), location.hash);
+    }
   };
   const doMb = (mb) => { if (!(mb >= 2)) return toast('Escribe un peso de al menos 2 MB'); if (file.size <= mb * 1e6) return toast(`Ya pesa ${fmtSize(file.size)}: cabe sin comprimir`); job(`Comprimiendo a ${mb} MB…`, (p, t) => compressToSize(file, mb, p, t)); };
   $$('#mbChips [data-mb]').forEach((b) => b.onclick = () => doMb(+b.dataset.mb));
@@ -1193,13 +1203,15 @@ async function viewRepair() {
   $('#back').onclick = () => go('#/');
   $('#f').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
-    const ov = overlay('Reparando…', 'Lo hago aquí mismo, sin subir nada.');
+    const token = newToken();
+    const ov = overlay('Reparando…', 'Lo hago aquí mismo, sin subir nada.', { onCancel: () => { cancelToken(token); toast('Cancelado'); } });
     try {
       const { file, info } = await repairVideo(f, (p) => ov.progress(p));
+      clearToken(token); if (token.cancelled) return;
       ov.close();
       $('#res').innerHTML = `<div class="check">✓ Listo: ahora dura ${fmtTime(info.duration)} y pesa ${fmtSize(file.size)}.</div><div class="row" style="margin-top:10px"><button class="btn primary" id="sv">Guardar o compartir</button></div>`;
       $('#sv').onclick = () => shareOrDownload(file);
-    } catch (err) { ov.close(); toast('No pude repararlo: ' + (err.message || err), 6000); }
+    } catch (err) { clearToken(token); ov.close(); if (token.cancelled || isCancelled(err)) return; toast('No pude repararlo: ' + (err.message || err), 6000); }
   };
 }
 
