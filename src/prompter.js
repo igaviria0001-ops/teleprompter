@@ -114,20 +114,30 @@ export class Prompter {
     this.setPos(this.p + (dyPx / lh) * perLine);
   }
 
-  // Coincidencia de voz: unidad -> palabra
-  onVoiceMatch(unitPos) {
+  // Coincidencia de voz: unidad -> palabra.
+  // El reconocedor entrega cada palabra con algo de retraso (≈0,3–0,6 s), así que guardo cuándo llegó
+  // para proyectar dónde vas de verdad mientras sigues hablando.
+  onVoiceMatch(unitPos, info = {}) {
     const u = this.parsed.units[Math.max(0, unitPos - 1)];
     if (!u) return;
     const w = unitPos >= this.parsed.units.length ? this.words.length : u.wi + 1;
     const tTarget = timeAtPos(this.ref, w);
     const now = performance.now();
-    // aprender tu velocidad: cuánto avanza el mapa por segundo real
-    if (this.lastMatch) {
-      const dtReal = (now - this.lastMatch.now) / 1000; const dMap = tTarget - this.lastMatch.t;
-      if (dtReal > 0.5 && dMap > 0) { const r = dMap / dtReal; this.adaptRate = Math.max(0.5, Math.min(2, this.adaptRate * 0.75 + r * 0.25)); }
+    // aprender tu velocidad real: ventana de las últimas coincidencias (más estable que dos puntos sueltos)
+    const H = this.matchHist || (this.matchHist = []);
+    if (tTarget > (H.length ? H[H.length - 1].t : -1)) { H.push({ now, t: tTarget }); while (H.length > 8 || (H.length > 2 && now - H[0].now > 7000)) H.shift(); }
+    if (H.length >= 3) {
+      const a = H[0], b = H[H.length - 1]; const dtReal = (b.now - a.now) / 1000 - this.silentSum(a.now, b.now);
+      if (dtReal > 0.8) { const r = (b.t - a.t) / dtReal; if (r > 0) this.adaptRate = Math.max(0.5, Math.min(2.6, this.adaptRate * 0.55 + r * 0.45)); }
     }
-    this.lastMatch = { now, t: tTarget };
-    this.voiceTarget = tTarget;
+    if (info.backward) this.backJump = { t: tTarget, at: now };
+    this.voiceTarget = tTarget; this.voiceAt = now;
+  }
+  // segundos de silencio entre dos instantes (para no contar las pausas como lentitud)
+  silentSum(a, b) {
+    const L = this.silLog || []; let s = 0;
+    for (const [s0, s1] of L) { const x = Math.max(a, s0), y = Math.min(b, s1 ?? b); if (y > x) s += (y - x) / 1000; }
+    return s;
   }
 
   frame(now) {
@@ -149,20 +159,38 @@ export class Prompter {
       } else if (this.mode === 'voz') {
         const gate = this.opts.settings.pauseOnSilence !== false;
         const off = this.matcher && this.matcher.offScriptSince && now - this.matcher.offScriptSince > 1400 && speaking;
+        const silent = gate && vad && silentMs > 450;
+        // registro de silencios (para medir tu velocidad sin contar pausas)
+        const L = this.silLog || (this.silLog = []);
+        if (silent && (!L.length || L[L.length - 1][1] != null)) L.push([now - silentMs, null]);
+        if (!silent && L.length && L[L.length - 1][1] == null) L[L.length - 1][1] = now;
+        if (L.length > 30) L.shift();
         let r = this.adaptRate * this.speedMul;
-        if (gate && vad && silentMs > 450) { r = 0; status = this.everSpoke ? 'Pausa: te espero' : 'Empieza a leer cuando quieras'; }
+        if (silent) { r = 0; status = this.everSpoke ? 'Pausa: te espero' : 'Empieza a leer cuando quieras'; }
         else if (off) { r = 0; status = 'Improvisando: te espero'; }
         else status = this.matcher ? 'Siguiendo tu voz' : 'Siguiendo tu voz (sin reconocedor: por silencio)';
-        // corrección hacia la última palabra reconocida
         if (this.voiceTarget != null) {
-          const err = this.voiceTarget - this.t;
-          if (err > 0.25) r += Math.min(3, err * 1.6);           // atrasado: alcanza
-          else if (err < -1.2) r *= 0.35;                          // muy adelantado: frena
-          if (err > 4) this.t = this.voiceTarget - 0.3;            // salto grande (te saltaste un trozo)
+          // dónde vas de verdad: lo último reconocido + lo que has hablado desde entonces (+ el retraso del reconocedor)
+          if (silent) this.lastSilentAt = now;
+          const since = (now - Math.max(this.voiceAt, this.lastSilentAt || 0)) / 1000; // solo el tiempo hablando
+          const talking = speaking && !off;
+          const ahead = talking ? Math.min(1.6, since + 0.35) * this.adaptRate * this.speedMul : 0;
+          const est = this.voiceTarget + ahead;
+          const err = est - this.t;
+          if (err > 2.2) { this.t = est - 0.15; r = 0; }           // te adelantaste mucho: salto (el texto se desliza suave)
+          else if (err > 0.12) { this.catchTo = est; r = Math.max(r, this.adaptRate * this.speedMul) + Math.min(5, err * 3.2); } // atrasado: alcanza rápido (también en pausa)
+          else if (err < -0.6) r *= Math.max(0, 1 + (err + 0.6) * 1.5); // adelantado: frena hasta esperarte
+          // en una pausa larga, si me pasé de la última palabra que dijiste, vuelvo suave hasta ella
+          if (silent && silentMs > 700 && err < -0.25) this.t = Math.max(est + 0.1, this.t + err * Math.min(1, dt * 2));
+          // retroceso confirmado (repetiste una frase)
+          if (this.backJump && now - this.backJump.at < 1500 && this.backJump.t < this.t - 1) { this.t = this.backJump.t; this.backJump = null; }
+          // nunca más de ~4 palabras por delante de lo que calculo que vas
+          const pe = posAtTime(ref, est), pNow = posAtTime(ref, this.t);
+          if (pNow > pe + 4) r = 0;
         }
-        // nunca adelantarse más de ~6 palabras a lo último oído
-        if (this.voiceTarget != null) { const pv = posAtTime(ref, this.voiceTarget); const pNow = posAtTime(ref, this.t); if (pNow > pv + 6) r = 0; }
-        this.t += dt * r;
+        const nt = this.t + dt * r;
+        this.t = this.catchTo != null ? Math.max(this.t, Math.min(nt, this.catchTo + (silent ? 0 : 0.3))) : nt;
+        this.catchTo = null;
       } else { // ritmo o mapa
         const gate = this.opts.settings.pauseOnSilence && vad;
         if (gate && this.everSpoke && silentMs > 600) status = 'Pausa: te espero';

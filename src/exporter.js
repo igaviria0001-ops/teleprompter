@@ -1,5 +1,5 @@
 // Exportación: MP4 normal con duración correcta, compresión a un peso, partes, solo audio, compartir.
-import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget } from 'mediabunny';
+import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, AudioSampleSink, EncodedPacketSink } from 'mediabunny';
 import { newFile, getFile, removeFile, canWritable } from './storage.js';
 import { ensureAac } from './recorder.js';
 
@@ -17,6 +17,16 @@ async function readTarget(t, type = 'video/mp4') {
 }
 
 // Ejecuta una conversión con progreso. Devuelve el File resultante.
+// shift: segundos que se mueve el audio (negativo = antes). Sirve para poner la voz en su sitio frente a la boca.
+export function audioShiftProcess(shift) {
+  return (sample) => {
+    const t = sample.timestamp + shift;
+    if (t < 0) { sample.close(); return null; }
+    sample.setTimestamp(t);
+    return sample;
+  };
+}
+
 async function run(inputFile, outName, opts, onProgress, { audioOnly = false } = {}) {
   await ensureAac();
   const input = new Input({ source: new BlobSource(inputFile), formats: ALL_FORMATS });
@@ -41,10 +51,19 @@ export async function probe(file) {
 }
 
 // De la grabación cruda (fragmentada o WebM) a un MP4 normal con la cabecera al principio.
-export async function finalizeTake(raw, finalName, { trim, onProgress } = {}) {
+export async function finalizeTake(raw, finalName, { trim, onProgress, avShift = 0 } = {}) {
   const file = raw.blob || await getFile(raw.rawName);
   const opts = { video: { codec: 'avc' }, audio: { codec: 'aac', bitrate: 128000 } };
-  if (trim && trim.end > trim.start) opts.trim = trim;
+  if (Math.abs(avShift) >= 0.01) Object.assign(opts.audio, { process: audioShiftProcess(avShift), forceTranscode: true });
+  // Al empezar a grabar, el codificador del teléfono tarda en arrancar y se pierden cuadros: queda un hueco
+  // y la imagen se ve congelada al inicio. Empiezo el video después de ese hueco.
+  const clean = await cleanStart(file).catch(() => 0);
+  if (clean > 0) {
+    const info = await probe(file);
+    if (!trim) trim = { start: 0, end: info.duration };
+    trim = { start: Math.max(trim.start, clean), end: trim.end };
+  }
+  if (trim && trim.end > trim.start + 0.5) opts.trim = trim;
   const out = await run(file, finalName, opts, onProgress);
   const info = await probe(out);
   if (raw.rawName) await removeFile(raw.rawName);
@@ -153,4 +172,48 @@ export function fmtSize(b) {
   if (b >= 1e9) return (b / 1e9).toFixed(2) + ' GB';
   if (b >= 1e6) return (b / 1e6).toFixed(1) + ' MB';
   return Math.max(1, Math.round(b / 1e3)) + ' KB';
+}
+
+// Energía del audio cada 10 ms en el tiempo de presentación del archivo (para medir la sincronía con la boca).
+export async function audioEnvelope(file, hop = 0.01) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const at = await input.getPrimaryAudioTrack();
+  if (!at) return null;
+  const sink = new AudioSampleSink(at);
+  const env = []; let t0 = null;
+  for await (const s of sink.samples()) {
+    const sr = s.sampleRate, n = s.numberOfFrames;
+    const buf = new Float32Array(n); s.copyTo(buf, { planeIndex: 0, format: 'f32-planar' });
+    if (t0 === null) t0 = s.timestamp;
+    for (let i = 0; i < n; i++) {
+      const k = Math.floor((s.timestamp + i / sr) / hop);
+      if (k < 0) continue;
+      env[k] = (env[k] || 0) + buf[i] * buf[i];
+    }
+    s.close();
+  }
+  for (let k = 0; k < env.length; k++) env[k] = Math.sqrt((env[k] || 0) / (hop * 48000));
+  return { hop, env, start: t0 };
+}
+
+// Primer instante desde el que la imagen avanza sin huecos (mira los primeros 6 s).
+export async function cleanStart(file) {
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const vt = await input.getPrimaryVideoTrack();
+  if (!vt) return 0;
+  const sink = new EncodedPacketSink(vt);
+  const ts = [];
+  for await (const p of sink.packets(undefined, undefined, { metadataOnly: true })) { ts.push(p.timestamp); if (p.timestamp > 6) break; }
+  ts.sort((a, b) => a - b);
+  const first = ts[0] ?? 0;
+  let start = 0;
+  for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25) start = ts[i];
+  return start > first ? start : 0;
+}
+
+// Mueve el audio frente a la imagen (sin tocar la imagen) y crea un archivo nuevo.
+export async function shiftAudio(file, shift, outName, onProgress) {
+  const cs = await cleanStart(file).catch(() => 0);
+  const out = await run(file, outName, { ...(cs > 0 ? { trim: { start: cs } } : {}), video: { codec: 'avc' }, audio: { codec: 'aac', bitrate: 128000, process: audioShiftProcess(shift), forceTranscode: true } }, onProgress);
+  return { file: out, info: await probe(out) };
 }

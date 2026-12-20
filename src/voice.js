@@ -7,10 +7,18 @@ const MODELS = {
 const cache = {};
 let voskMod = null;
 
+// vosk-browser es un paquete UMD: según el empaquetador, createModel queda en la raíz, en default o en default.Vosk.
 async function loadVosk() {
-  if (!voskMod) voskMod = await import('vosk-browser');
+  if (!voskMod) {
+    const m = await import('vosk-browser');
+    const cands = [m, m && m.default, m && m.default && m.default.Vosk, m && m.Vosk, typeof self !== 'undefined' && self.Vosk];
+    voskMod = cands.find((c) => c && typeof c.createModel === 'function');
+    if (!voskMod) throw new Error('No pude iniciar el reconocedor de voz');
+  }
   return voskMod;
 }
+// El trabajador de Vosk vive en una URL blob:, así que la dirección del modelo debe ser absoluta.
+const absUrl = (u) => new URL(u, location.href).href;
 
 export function modelInfo(lang) { return MODELS[lang] || MODELS.es; }
 
@@ -24,7 +32,11 @@ export async function getModel(lang, onStatus = () => {}) {
   cache[lang] = (async () => {
     onStatus('Cargando el reconocedor de voz…');
     const { createModel } = await loadVosk();
-    const model = await createModel(modelInfo(lang).url);
+    // Si el modelo no arranca (descarga cortada, archivo dañado), Vosk no avisa: pongo un límite de tiempo.
+    const model = await Promise.race([
+      createModel(absUrl(modelInfo(lang).url)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('El reconocedor tardó demasiado en cargar')), 120000)),
+    ]);
     onStatus('Reconocedor listo');
     return model;
   })();
@@ -34,7 +46,9 @@ export async function getModel(lang, onStatus = () => {}) {
 // Sesión en vivo: entrega las últimas palabras oídas (finales + parciales) cada vez que cambian.
 export class LiveRecognizer {
   constructor(model, sampleRate, grammar, onWords) {
-    this.rec = new model.KaldiRecognizer(sampleRate, grammar ? JSON.stringify(grammar) : undefined);
+    // Vosk trabaja a 16 kHz: bajo el audio aquí para mandarle 3 veces menos datos (menos retraso en el celular).
+    this.inRate = sampleRate; this.carry = 0;
+    this.rec = new model.KaldiRecognizer(16000, grammar ? JSON.stringify(grammar) : undefined);
     this.finals = []; this.partial = []; this.onWords = onWords; this.alive = true;
     this.rec.on('result', (m) => {
       const t = (m.result && m.result.text) || '';
@@ -51,7 +65,20 @@ export class LiveRecognizer {
     });
   }
   emit(final) { if (this.alive) this.onWords([...this.finals.slice(-8), ...this.partial].slice(-10), final); }
-  push(pcm, sampleRate) { if (this.alive) this.rec.acceptWaveformFloat(pcm, sampleRate); }
+  push(pcm, sampleRate = this.inRate) {
+    if (!this.alive) return;
+    if (sampleRate === 16000) return this.rec.acceptWaveformFloat(pcm, 16000);
+    const step = sampleRate / 16000; // p. ej. 3 a 48 kHz, 2,756 a 44,1 kHz
+    const n = Math.floor((pcm.length - this.carry) / step);
+    const out = new Float32Array(Math.max(0, n));
+    for (let i = 0; i < n; i++) {
+      const a = this.carry + i * step, i0 = Math.floor(a), i1 = Math.min(pcm.length - 1, Math.floor(a + step));
+      let acc = 0, c = 0; for (let k = i0; k <= i1 && k < pcm.length; k++) { acc += pcm[k]; c++; }
+      out[i] = c ? acc / c : 0;
+    }
+    this.carry = this.carry + n * step - pcm.length; if (this.carry < 0) this.carry = 0;
+    if (out.length) this.rec.acceptWaveformFloat(out, 16000);
+  }
   stop() { this.alive = false; try { this.rec.remove(); } catch (e) { /* nada */ } }
 }
 

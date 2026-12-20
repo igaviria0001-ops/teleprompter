@@ -24,7 +24,7 @@ export class LiveMatcher {
     if (!keys.length) return null;
     const tail = keys.slice(-6);
     const U = this.units;
-    const lo = Math.max(0, this.pos - 4), hi = Math.min(U.length, this.pos + 45);
+    const lo = Math.max(0, this.pos - 12), hi = Math.min(U.length, this.pos + 50);
     let best = null;
     // Busca, para cada posible final j en la ventana, cuántas de las últimas palabras oídas coinciden hacia atrás.
     for (let j = lo; j < hi; j++) {
@@ -43,7 +43,7 @@ export class LiveMatcher {
       if (!run) continue;
       const dist = j + 1 - this.pos;
       // preferir avanzar poco; castigar retrocesos
-      const penalty = dist < 0 ? 0.6 * -dist : 0.015 * Math.max(0, dist - 3);
+      const penalty = dist < 0 ? 0.5 + 0.15 * -dist : 0.015 * Math.max(0, dist - 3);
       const total = score - penalty;
       if (!best || total > best.total) best = { j, run, total, letters };
     }
@@ -51,13 +51,16 @@ export class LiveMatcher {
     const newPos = best.j + 1;
     const backward = newPos < this.pos;
     const strong = best.run >= 3 || (best.run >= 2 && best.letters >= 7) || (best.run === 1 && best.letters >= 7 && Math.abs(newPos - this.pos) <= 2);
-    const okForward = !backward && (best.run >= 2 || (best.run === 1 && Math.abs(newPos - this.pos) <= 2 && best.letters >= 4));
-    if ((backward && best.run >= 3) || (!backward && (okForward || strong))) {
+    const d = newPos - this.pos;
+    const okForward = !backward && (best.run >= 2 || (best.run === 1 && ((d <= 2 && best.letters >= 4) || (d <= 4 && best.letters >= 6))));
+    // retroceder solo si de verdad repetiste: 4 palabras seguidas (o 3 largas)
+    const okBack = backward && (best.run >= 4 || (best.run >= 3 && best.letters >= 14));
+    if (okBack || (!backward && (okForward || strong))) {
       const moved = newPos !== this.pos;
       this.pos = newPos;
       this.lastMatchAt = now; this.offScriptSince = 0;
       if (moved) { this.history.push({ t: now, unit: newPos }); if (this.history.length > 12) this.history.shift(); }
-      return { moved, pos: this.pos, confidence: Math.min(1, best.total / 3) };
+      return { moved, backward, pos: this.pos, confidence: Math.min(1, best.total / 3) };
     }
     return { moved: false, pos: this.pos };
   }

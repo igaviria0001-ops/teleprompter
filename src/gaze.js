@@ -2,6 +2,7 @@
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget, CanvasSink } from 'mediabunny';
 import { newFile, getFile, canWritable } from './storage.js';
 import { ensureAac } from './recorder.js';
+import { cleanStart } from './exporter.js';
 
 const GOOGLE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 let lmP = null;
@@ -51,7 +52,9 @@ export function measure(result, w, h) {
   const nose = P(1), le = P(33), re = P(263);
   const faceW = Math.hypot(re.x - le.x, re.y - le.y) || 1;
   const head = { x: (nose.x - (le.x + re.x) / 2) / faceW, y: (nose.y - (le.y + re.y) / 2) / faceW };
-  return { eyes, head };
+  // boca: apertura entre labios internos (13 arriba, 14 abajo) en anchos de cara, y jawOpen del modelo
+  const mouth = { gap: Math.hypot(P(14).x - P(13).x, P(14).y - P(13).y) / faceW, jaw: bs.jawOpen ?? 0 };
+  return { eyes, head, mouth };
 }
 
 // Combina los dos ojos en una sola mirada (promedio de desplazamientos normalizados).
@@ -69,7 +72,14 @@ export class LiveCalibrator {
           try {
             const r = this.lm.detectForVideo(this.video, Math.round(t));
             const m = measure(r, this.video.videoWidth, this.video.videoHeight);
-            if (m && Math.max(m.eyes[0].blink, m.eyes[1].blink) < 0.35) this.samples[this.phase].push({ g: gazeOf(m), head: m.head });
+            if (m && Math.max(m.eyes[0].blink, m.eyes[1].blink) < 0.35) {
+              this.samples[this.phase].push({ g: gazeOf(m), head: m.head });
+              // candidatos a "ojos de referencia" (modo HD): unos cuantos cuadros mirando al lente
+              if (this.phase === 'cam' && this.samples.cam.length > 3 && (!this.lastDonorT || t - this.lastDonorT > 180) && (this.donors || (this.donors = [])).length < 8) {
+                this.lastDonorT = t;
+                createImageBitmap(this.video).then((image) => this.donors.push({ image, m })).catch(() => {});
+              }
+            }
           } catch (e) { /* cuadro no listo */ }
         }
       }
@@ -83,6 +93,10 @@ export class LiveCalibrator {
     const med = (arr, f) => { const v = arr.map(f).sort((a, b) => a - b); return v.length ? v[Math.floor(v.length / 2)] : null; };
     const { cam, text } = this.samples;
     if (cam.length < 5) return null;
+    const camG = { x: med(cam, (s) => s.g.x), y: med(cam, (s) => s.g.y) };
+    const ds = (this.donors || []).slice().sort((a, b) => donorScore(b.m, camG) - donorScore(a.m, camG));
+    this.donor = ds[0] || null;
+    ds.slice(1).forEach((d) => d.image.close && d.image.close());
     return {
       cam: { x: med(cam, (s) => s.g.x), y: med(cam, (s) => s.g.y) },
       text: text.length >= 3 ? { x: med(text, (s) => s.g.x), y: med(text, (s) => s.g.y) } : null,
@@ -141,7 +155,7 @@ export function planCorrection(an, opts) {
   const lx = zeroPhase(gx, 0.04), ly = zeroPhase(gy, 0.04);
   const med = (a) => { const v = Array.from(a).filter((_, i) => valid[i] && blink[i] < 0.35).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
   const textC = opts.calib && opts.calib.text ? opts.calib.text : { x: med(gx), y: med(gy) };
-  let camC = opts.calib ? opts.calib.cam : { x: textC.x, y: textC.y - 0.045 };
+  let camC = opts.calib && opts.calib.cam ? opts.calib.cam : { x: textC.x, y: textC.y - 0.06 };
   camC = { x: camC.x, y: camC.y + (opts.heightOffset || 0) };
   const headBase = opts.calib && opts.calib.head ? opts.calib.head : { x: med(hx), y: med(hy) };
   // dispersión normal de lectura (para reconocer miradas a propósito)
@@ -172,7 +186,8 @@ export function planCorrection(an, opts) {
     const irisR = (m.eyes[0].irisR + m.eyes[1].irisR) / 2;
     const lim = irisR * 0.6; const mag = Math.hypot(dx, dy);
     if (mag > lim) { dx *= lim / mag; dy *= lim / mag; }
-    out[i] = { t: F[i].t, dx, dy, w };
+    const cl = (v) => Math.max(-0.02, Math.min(0.02, v));
+    out[i] = { t: F[i].t, dx, dy, w, hd: opts.hd ? 1 : 0, mx: cl(0.5 * (gx[i] - sx[i])), my: cl(0.5 * (gy[i] - sy[i])) };
   }
   return { plan: out, camC, textC, coverage: valid.filter(Boolean).length / Math.max(1, n) };
 }
@@ -180,32 +195,65 @@ const clamp01 = (v) => Math.max(0, Math.min(1, v));
 function quant(arr, q) { const v = arr.slice().sort((a, b) => a - b); return v.length ? v[Math.floor((v.length - 1) * q)] : 0; }
 
 // ---------- Render con WebGL ----------
+// Dos modos que se combinan por ojo:
+//  · Iris: mueve el iris dentro de la abertura del ojo (sirve sin referencia).
+//  · HD: pone tus propios ojos mirando a la cámara (de la calibración o de un cuadro donde mirabas al lente),
+//    alineados con las esquinas del ojo de cada cuadro, con el color y la luz igualados al cuadro.
 const VS = `attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p,0.,1.); }`;
-const FS = `precision highp float; varying vec2 uv; uniform sampler2D tex; uniform vec2 res;
+const FS = `precision highp float; varying vec2 uv; uniform sampler2D tex; uniform sampler2D don; uniform vec2 res; uniform vec2 dres;
 uniform vec4 eA[2]; // cx, cy, ax, ay (centro y eje en píxeles)
 uniform vec4 eB[2]; // width, up, down, irisR (normalizados por ancho)
 uniform vec4 eC[2]; // irisX, irisY (normalizado), dx, dy (normalizado)
+uniform vec4 dA[2]; // ojo de referencia: cx, cy, ax, ay
+uniform vec4 dB[2]; // ojo de referencia: width, up, down, peso HD (0..1)
+uniform vec4 dC[2]; // desplazamiento fino (micromovimientos), en anchos de ojo
+vec2 toEye(vec2 p, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return vec2(dot(p - A.xy, ax), dot(p - A.xy, ny)) / W; }
+vec2 fromEye(vec2 q, vec4 A, float W){ vec2 ax = A.zw; vec2 ny = vec2(-ax.y, ax.x); return A.xy + (q.x * ax + q.y * ny) * W; }
 void main(){
   vec2 p = uv * res; vec2 off = vec2(0.);
+  float hdw = 0.; vec3 hdc = vec3(0.);
   for (int k = 0; k < 2; k++) {
-    vec2 c = eA[k].xy; vec2 ax = eA[k].zw; vec2 ny = vec2(-ax.y, ax.x); float W = eB[k].x;
+    float W = eB[k].x;
     if (W < 1.) continue;
-    vec2 q = vec2(dot(p - c, ax), dot(p - c, ny)) / W;           // coordenadas del ojo
-    float a = 0.54; float b = max(0.06, (eB[k].z - eB[k].y) * 0.56); // abertura visible del ojo, con un pequeño margen
+    vec2 ax = eA[k].zw; vec2 ny = vec2(-ax.y, ax.x);
+    vec2 q = toEye(p, eA[k], W);
+    float a = 0.54; float b = max(0.06, (eB[k].z - eB[k].y) * 0.56);
     float yc = (eB[k].y + eB[k].z) * 0.5;
     float e = pow(q.x / a, 2.) + pow((q.y - yc) / b, 2.);
     float mask = 1. - smoothstep(0.6, 1.0, e);
-    vec2 d = eC[k].zw;                                             // desplazamiento deseado del iris
-    vec2 dest = eC[k].xy + d;
-    float ir = eB[k].w;
-    float g = 1. - smoothstep(ir * 1.08, ir * 2.3, length(q - dest)); // el iris se mueve entero; el blanco absorbe el cambio
-    // párpado superior: acompaña el movimiento vertical del iris (sube un poco si el iris sube)
+    vec2 d = eC[k].zw; vec2 dest = eC[k].xy + d; float ir = eB[k].w;
+    float g = 1. - smoothstep(ir * 1.08, ir * 2.3, length(q - dest));
     float lid = exp(-pow((q.y - eB[k].y) / (b * 0.55), 2.)) * exp(-pow(q.x / (a * 0.7), 2.));
     vec2 dq = d * g + vec2(0., d.y * 0.45) * lid;
-    vec2 dpx = (dq.x * ax + dq.y * ny) * W * mask;
-    off += dpx;
+    off += (dq.x * ax + dq.y * ny) * W * mask;
+    // ---- HD: ojo de referencia ----
+    float wd = dB[k].w; float WD = dB[k].x;
+    if (wd > 0.001 && WD > 1.) {
+      float top = min(eB[k].y, dB[k].y) - 0.13, bot = max(eB[k].z, dB[k].z) + 0.05;
+      float ycH = (top + bot) * 0.5, bH = max(0.12, (bot - top) * 0.5), aH = 0.62;
+      float eh = pow(q.x / aH, 2.) + pow((q.y - ycH) / bH, 2.);
+      float mH = (1. - smoothstep(0.45, 1.0, eh)) * wd;
+      if (mH > 0.001) {
+        vec2 dp = fromEye(q - dC[k].xy, dA[k], WD);
+        // igualar luz y color: anillo de piel alrededor del ojo en los dos cuadros
+        vec3 sT = vec3(0.), sD = vec3(0.);
+        for (int r = 0; r < 8; r++) {
+          float ang = float(r) * 0.7853982;
+          vec2 rq = vec2(cos(ang) * 0.78, ycH + sin(ang) * (bH + 0.16));
+          sT += texture2D(tex, fromEye(rq, eA[k], W) / res).rgb;
+          sD += texture2D(don, fromEye(rq, dA[k], WD) / dres).rgb;
+        }
+        vec3 gc = clamp((sT + 0.02) / (sD + 0.02), 0.55, 1.8);
+        float gl = clamp((dot(sT, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(sD, vec3(0.299, 0.587, 0.114)) + 0.02), 0.55, 1.8);
+        vec3 gain = mix(vec3(gl), gc, 0.45); // sobre todo luz; color solo a medias, para no teñir el iris
+        vec3 c = texture2D(don, dp / dres).rgb * gain;
+        hdc += c * mH; hdw += mH;
+      }
+    }
   }
-  gl_FragColor = texture2D(tex, (p - off) / res);
+  vec3 base = texture2D(tex, (p - off) / res).rgb;
+  if (hdw > 0.) { float m = min(1., hdw); base = mix(base, hdc / hdw, m); }
+  gl_FragColor = vec4(base, 1.);
 }`;
 
 export class GazeRenderer {
@@ -218,37 +266,137 @@ export class GazeRenderer {
     const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr); gl.useProgram(pr);
     const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    this.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    this.u = { res: gl.getUniformLocation(pr, 'res'), eA: gl.getUniformLocation(pr, 'eA'), eB: gl.getUniformLocation(pr, 'eB'), eC: gl.getUniformLocation(pr, 'eC') };
-    gl.uniform2f(this.u.res, W, H); gl.viewport(0, 0, W, H);
+    const mkTex = (unit) => { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
+    this.dtex = mkTex(1); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    this.tex = mkTex(0);
+    const U = (n) => gl.getUniformLocation(pr, n);
+    this.u = { res: U('res'), dres: U('dres'), eA: U('eA'), eB: U('eB'), eC: U('eC'), dA: U('dA'), dB: U('dB'), dC: U('dC') };
+    gl.uniform1i(U('tex'), 0); gl.uniform1i(U('don'), 1);
+    gl.uniform2f(this.u.res, W, H); gl.uniform2f(this.u.dres, 1, 1); gl.viewport(0, 0, W, H);
+    this.donor = null;
+  }
+  // donor: { image (ImageBitmap/canvas), m (medidas en píxeles de esa imagen) }
+  setDonor(donor) {
+    const gl = this.gl;
+    this.donor = donor && donor.m ? donor : null;
+    if (!this.donor) return;
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.dtex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, donor.image);
+    gl.uniform2f(this.u.dres, donor.image.width, donor.image.height);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex);
   }
   // source: VideoFrame o canvas; m: medidas (en píxeles del análisis); scale: análisis → video
   render(source, m, step, scale) {
     const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    const A = new Float32Array(8), B = new Float32Array(8), C = new Float32Array(8);
+    const A = new Float32Array(8), B = new Float32Array(8), C = new Float32Array(8), DA = new Float32Array(8), DB = new Float32Array(8), DC = new Float32Array(8);
     if (m && step && step.w > 0.001) {
+      const hd = this.donor && step.hd ? step.hd : 0;
       m.eyes.forEach((e, k) => {
         A.set([e.cx * scale, e.cy * scale, e.ax, e.ay], k * 4);
         B.set([e.width * scale, e.up, e.down, e.irisR], k * 4);
-        C.set([e.iris.x, e.iris.y, step.dx, step.dy], k * 4);
+        // en HD el iris lo pone la referencia: solo queda un empujón suave por si la referencia no basta
+        const f = hd ? 1 - hd : 1;
+        C.set([e.iris.x, e.iris.y, step.dx * f, step.dy * f], k * 4);
+        if (hd) {
+          const d = this.donor.m.eyes[k];
+          DA.set([d.cx, d.cy, d.ax, d.ay], k * 4);
+          DB.set([d.width, d.up, d.down, hd * step.w], k * 4);
+          DC.set([step.mx || 0, step.my || 0, 0, 0], k * 4);
+        }
       });
     }
     gl.uniform4fv(this.u.eA, A); gl.uniform4fv(this.u.eB, B); gl.uniform4fv(this.u.eC, C);
+    gl.uniform4fv(this.u.dA, DA); gl.uniform4fv(this.u.dB, DB); gl.uniform4fv(this.u.dC, DC);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     return this.canvas;
   }
 }
 
+// ---------- Ojos de referencia (modo HD) ----------
+// Qué tan buena es una imagen como referencia: ojos abiertos, sin parpadeo, mirando a la cámara.
+function donorScore(m, cam) {
+  const open = (m.eyes[0].down - m.eyes[0].up + m.eyes[1].down - m.eyes[1].up) / 2;
+  const blink = Math.max(m.eyes[0].blink, m.eyes[1].blink);
+  const g = gazeOf(m);
+  const dist = cam ? Math.hypot(g.x - cam.x, g.y - cam.y) : 0;
+  return open * 2 - blink - dist * 4;
+}
+// Guarda la referencia como JPEG (para la base de datos). Devuelve {blob, m, w, h}.
+export async function donorToStore(d) {
+  const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(d.image.width, d.image.height) : Object.assign(document.createElement('canvas'), { width: d.image.width, height: d.image.height });
+  c.getContext('2d').drawImage(d.image, 0, 0);
+  const blob = c.convertToBlob ? await c.convertToBlob({ type: 'image/jpeg', quality: 0.93 }) : await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.93));
+  return { blob, m: d.m, w: d.image.width, h: d.image.height };
+}
+export async function donorFromStore(s) {
+  if (!s || !s.blob) return null;
+  return { image: await createImageBitmap(s.blob), m: s.m };
+}
+
+// Busca dentro del mismo video el cuadro donde mejor miras a la cámara (si existe).
+export async function pickDonorFromVideo(file, an, planRes, { requireUp = true } = {}) {
+  const F = an.frames; const cam = planRes.camC, text = planRes.textC;
+  let best = null;
+  for (const f of F) {
+    if (!f.m) continue;
+    const g = gazeOf(f.m);
+    if (Math.max(f.m.eyes[0].blink, f.m.eyes[1].blink) > 0.25) continue;
+    // tiene que mirar claramente más arriba que la lectura (hacia el lente)
+    if (requireUp && !(g.y < text.y - 0.015)) continue;
+    const sc = requireUp ? donorScore(f.m, cam) : donorScore(f.m, null) - g.y * 6;
+    if (!best || sc > best.sc) best = { f, sc };
+  }
+  if (!best) return null;
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const vt = await input.getPrimaryVideoTrack();
+  const sink = new CanvasSink(vt, { poolSize: 1 });
+  const wc = await sink.getCanvas(best.f.t);
+  if (!wc) return null;
+  const sc = vt.displayWidth / an.aw;
+  const m = scaleMeasure(best.f.m, sc);
+  const img = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(wc.canvas.width, wc.canvas.height) : Object.assign(document.createElement('canvas'), { width: wc.canvas.width, height: wc.canvas.height });
+  img.getContext('2d').drawImage(wc.canvas, 0, 0);
+  return { image: img, m, t: best.f.t };
+}
+// medidas en píxeles de otra resolución
+export function scaleMeasure(m, sc) {
+  return { ...m, eyes: m.eyes.map((e) => ({ ...e, cx: e.cx * sc, cy: e.cy * sc, width: e.width * sc })) };
+}
+
+// Toma la referencia con la cámara en vivo: la persona mira el lente unos segundos.
+export async function captureReference(video, { seconds = 3, onTick = () => {} } = {}) {
+  const lm = await loadLandmarker();
+  const cands = []; const t0 = performance.now(); let last = -1;
+  while (performance.now() - t0 < seconds * 1000) {
+    await new Promise((r) => requestAnimationFrame(r));
+    const t = performance.now(); if (t - last < 120 || video.readyState < 2) continue; last = t;
+    onTick((t - t0) / (seconds * 1000));
+    let m = null; try { m = measure(lm.detectForVideo(video, Math.round(t)), video.videoWidth, video.videoHeight); } catch (e) { m = null; }
+    if (!m || Math.max(m.eyes[0].blink, m.eyes[1].blink) > 0.3) continue;
+    const bmp = await createImageBitmap(video);
+    cands.push({ image: bmp, m });
+  }
+  if (cands.length < 3) return null;
+  // la mirada típica de esos segundos es "a la cámara"; elijo el cuadro más abierto y cercano a ella
+  const med = (f) => { const v = cands.map(f).sort((a, b) => a - b); return v[Math.floor(v.length / 2)]; };
+  const cam = { x: med((c) => gazeOf(c.m).x), y: med((c) => gazeOf(c.m).y) };
+  cands.sort((a, b) => donorScore(b.m, cam) - donorScore(a.m, cam));
+  cands.slice(1).forEach((c) => c.image.close && c.image.close());
+  return { ...cands[0], cam };
+}
+
 // Crea el video corregido (audio copiado tal cual).
-export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}) {
+export async function renderCorrected(file, an, planRes, outName, onProgress = () => {}, { donor = null, avShift = 0 } = {}) {
   await ensureAac();
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const vt = await input.getPrimaryVideoTrack();
   const W = vt.displayWidth, H = vt.displayHeight;
   const R = new GazeRenderer(W, H);
+  if (donor) R.setDonor(donor);
   const scale = W / an.aw;
   const F = an.frames, plan = planRes.plan;
   let idx = 0;
@@ -256,12 +404,17 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
   let target, opfs = await canWritable();
   if (opfs) { const h = await newFile(outName); target = new StreamTarget(await h.createWritable(), { chunked: true, chunkSize: 4 * 1024 * 1024 }); } else target = new BufferTarget();
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: opfs ? 'reserve' : 'in-memory' }), target });
+  // si el video empieza con la imagen congelada (cuadros perdidos al arrancar), empiezo después
+  const cs = await cleanStart(file).catch(() => 0);
+  // la conversión entrega los cuadros en el tiempo del archivo nuevo: este es el inicio en el tiempo original
+  const t0 = cs > 0 ? cs : Math.max(0, await input.getFirstTimestamp().catch(() => 0));
   const conv = await Conversion.init({
     input, output, showWarnings: false,
+    ...(cs > 0 ? { trim: { start: cs } } : {}),
     video: {
       codec: 'avc', bitrate: Math.round(Math.min(10e6, Math.max(3e6, (file.size * 8) / an.duration * 1.05))), forceTranscode: true,
       process: (sample) => {
-        const i = find(sample.timestamp);
+        const i = find(sample.timestamp + t0);
         const frame = sample.toVideoFrame();
         const c = R.render(frame, F[i].m, plan[i], scale);
         frame.close();
@@ -269,7 +422,7 @@ export async function renderCorrected(file, an, planRes, outName, onProgress = (
       },
       processedWidth: W, processedHeight: H,
     },
-    audio: { codec: 'aac' },
+    audio: Math.abs(avShift) >= 0.01 ? { codec: 'aac', bitrate: 128000, forceTranscode: true, process: (smp) => { const t = smp.timestamp + avShift; if (t < 0) { smp.close(); return null; } smp.setTimestamp(t); return smp; } } : { codec: 'aac' },
   });
   conv.onProgress = (p) => onProgress(p);
   await conv.execute();

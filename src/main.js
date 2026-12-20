@@ -4,13 +4,14 @@ import { mapFromRun } from './align.js';
 import { Prompter } from './prompter.js';
 import { MicGraph } from './audio.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
-import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe } from './exporter.js';
-import { idb, uid, getFile, removeFile, persist, storageEstimate } from './storage.js';
+import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio } from './exporter.js';
+import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
 import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
-import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer } from './gaze.js';
+import { measureSync, lagFromSeries } from './sync.js';
+import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, donorToStore, donorFromStore, captureReference } from './gaze.js';
 
 const app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -39,6 +40,8 @@ const ICON = {
   cam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6.5" width="13" height="11" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5"/></svg>',
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>',
+  film: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>',
+  sync: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h3l2-5 4 10 2-5h5"/></svg>',
   pen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
 };
 
@@ -46,7 +49,7 @@ const ICON = {
 const DEFAULTS = {
   fontSize: 44, colWidth: 74, lineHeight: 1.35, cuePos: 20, mirrorX: false, mirrorY: false, align: 'left',
   wpm: 140, pauseOnSilence: true, mode: 'voz', showCamera: true, quality: 'equilibrada', countdown: 3, facing: 'user',
-  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true,
+  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true, avShift: -0.08,
 };
 let settings = { ...DEFAULTS };
 async function loadSettings() {
@@ -103,7 +106,8 @@ async function viewHome() {
       <p>Pega lo que vas a decir y léelo mirando a la cámara. El texto sigue tu voz, te espera en las pausas y te entrega el video listo para compartir.</p>
       <div class="cta">
         <button class="btn primary big" id="newBtn">${ICON.pen} Nuevo guion</button>
-        <button class="btn big" id="repairBtn">${ICON.wrench} Reparar un video</button>
+        <label class="btn big" id="galBtn">${ICON.film} Mejorar un video<input type="file" id="galFile" accept="video/*,.mp4,.mov,.webm" hidden></label>
+        <button class="btn big ghost" id="repairBtn">${ICON.wrench} Reparar</button>
       </div>
     </section>
     <div class="sec-t"><h3>Tus guiones</h3>${scripts.length ? `<span>${scripts.length}</span>` : ''}</div>
@@ -126,6 +130,7 @@ async function viewHome() {
   $$('[data-take]').forEach((b) => b.onclick = () => go('#/toma/' + b.dataset.take));
   $('#newBtn').onclick = async () => { const s = await saveScript({ id: uid(), title: '', text: '', lang: 'es', created: Date.now() }); go('#/guion/' + s.id); };
   $('#repairBtn').onclick = () => go('#/reparar');
+  $('#galFile').onchange = (e) => { const f = e.target.files[0]; if (f) importVideo(f); };
   const tb = $('#takesBtn'); if (tb) tb.onclick = () => go('#/tomas');
   setupInstallButton($('#installBtn'));
   $('#permBtn').onclick = () => go('#/permisos');
@@ -490,6 +495,7 @@ async function viewPrompter(id, recordMode) {
   </div>`;
   const stage = $('#stage'), vp = $('#vp'), statusEl = $('#status'), cam = $('#cam');
   const P = new Prompter(vp, parsed, { plan, map: settings.mode === 'guia' ? guideMap : refMap, settings });
+  window.__P = P;
   P.applySettings(settings);
   P.setMode(settings.mode);
   P.speedMul = 1;
@@ -547,7 +553,7 @@ async function viewPrompter(id, recordMode) {
       P.matcher = matcher;
       recog = new LiveRecognizer(model, ctx.sampleRate, grammarFor(parsed), (words) => {
         const r = matcher.feed(words);
-        if (r && r.moved) P.onVoiceMatch(r.pos);
+        if (r && r.moved) P.onVoiceMatch(r.pos, { backward: r.backward });
       });
       mic.onPcm = (pcm, sr) => recog && recog.push(pcm, sr);
       mic.setPcm(true);
@@ -733,7 +739,7 @@ async function viewPrompter(id, recordMode) {
       await sleep(1000); if (!recorder) { calibrator && calibrator.stop(); return; }
     }
     countEl.classList.add('hide'); calibEl.classList.add('hide');
-    if (calibrator) { recorder.meta.calib = calibrator.stop(); }
+    if (calibrator) { recorder.meta.calib = calibrator.stop(); recorder.meta.donor = calibrator.donor || null; }
     P.runStart = performance.now(); P.cross.fill(null); P.lastIdx = -1;
     P.start(); refreshPlay(); showHud();
   }
@@ -760,8 +766,10 @@ async function viewPrompter(id, recordMode) {
       const title = (s.title || 'Discurso').replace(/[\\/:*?"<>|]+/g, '').slice(0, 60);
       const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '-');
       const finalName = `${title} ${stamp}.mp4`;
-      const { file, info } = await finalizeTake(raw, finalName, { trim, onProgress: (p) => ov.progress(p) });
-      const take = { id: rec.id, scriptId: s.id, calib: raw.meta.calib || null, name: file.name, created: Date.now(), duration: info.duration, size: file.size, width: info.video?.width, height: info.video?.height, recorded: dur, trimmed: !!trim };
+      const avShift = raw.meta.engine === 'webcodecs' ? (settings.avShift ?? -0.08) : 0;
+      const { file, info } = await finalizeTake(raw, finalName, { trim, avShift, onProgress: (p) => ov.progress(p) });
+      const take = { id: rec.id, scriptId: s.id, calib: raw.meta.calib || null, name: file.name, created: Date.now(), duration: info.duration, size: file.size, width: info.video?.width, height: info.video?.height, recorded: dur, trimmed: !!trim, avShift };
+      if (raw.meta.donor) { try { await idb.put('blobs', await donorToStore(raw.meta.donor), 'donor-' + take.id); take.hasDonor = true; } catch (e) { console.warn(e); } }
       if (!(file instanceof File) || !(await getFile(file.name).catch(() => null))) take.blob = true, await idb.put('blobs', file, 'take-' + take.id);
       await idb.put('takes', take);
       ov.close();
@@ -869,20 +877,33 @@ async function viewReview(id) {
       <div class="row"><button class="btn small" id="audio">Solo audio (M4A)</button><button class="btn small" id="link">Compartir por enlace (Drive)</button></div>
       <div id="outBox" style="margin-top:12px"></div>
     </div>
+    <div class="card" id="syncCard">
+      <h2><span class="ic">${ICON.sync}</span>Voz y boca al mismo tiempo</h2>
+      <p class="small muted" style="margin-top:0">Reviso si tu voz va adelantada o atrasada frente a tus labios y la pongo en su sitio. La imagen no se toca.</p>
+      <div class="row"><button class="btn primary" id="syncGo">Revisar y corregir</button></div>
+      <details class="more"><summary>Ajustar a mano</summary>
+        <div class="row" style="margin-top:8px"><input type="number" id="syncMs" placeholder="ms (− = voz antes)" style="width:170px" step="10"><button class="btn small" id="syncManual">Mover la voz</button></div>
+        <p class="small muted">Ejemplo: −100 hace que la voz suene una décima de segundo antes.</p></details>
+    </div>
     <div class="card" id="gazeCard">
-      <h2><span class="ic">${ICON.eye}</span>Corregir la mirada <span class="tag">beta</span></h2>
-      <p class="small muted" style="margin-top:0">Deja tus ojos mirando a la cámara aunque estuvieras leyendo. Respeta parpadeos y miradas a propósito, y se apaga sola si giras mucho la cabeza.${take.calib ? ' <span class="ok">Este video tiene calibración.</span>' : ' Este video no tiene calibración: ajusta la altura si hace falta.'}</p>
+      <h2><span class="ic">${ICON.eye}</span>Corregir la mirada</h2>
+      <p class="small muted" style="margin-top:0">Deja tus ojos mirando a la cámara aunque estuvieras leyendo. Respeta parpadeos y miradas a propósito, y se apaga sola si giras mucho la cabeza.</p>
+      <label class="f">Modo</label>
+      <div class="seg" id="gm"><button data-v="hd" class="on">HD: tus ojos mirando al lente</button><button data-v="iris">Solo mover el iris</button></div>
+      <p class="small muted" id="donorNote" style="margin:8px 0 0"></p>
+      <div class="row" style="margin-top:8px"><button class="btn small" id="refGo">${ICON.cam} Tomar referencia de mis ojos (3 s)</button></div>
       <div class="range"><label class="small muted">Fuerza: <b id="gsv">100%</b></label><span></span><input type="range" id="gs" min="0" max="100" value="100"></div>
       <div class="range"><label class="small muted">Naturalidad (movimiento que se conserva): <b id="gnv">12%</b></label><span></span><input type="range" id="gn" min="0" max="35" value="12"></div>
-      ${take.calib ? '' : '<div class="range"><label class="small muted">Altura de la mirada: <b id="ghv">0</b></label><span></span><input type="range" id="gh" min="-6" max="6" value="0"></div>'}
+      ${take.calib ? '' : '<div class="range"><label class="small muted">Altura de la mirada (modo iris): <b id="ghv">0</b></label><span></span><input type="range" id="gh" min="-6" max="6" value="0"></div>'}
+      <label class="switch" style="margin-top:6px"><span>Corregir también la sincronía de voz y boca</span><input type="checkbox" id="gsync" checked></label>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="gazeGo">Corregir mirada</button>${take.corrected ? '<button class="btn" id="cmp">Ver el original</button>' : ''}</div>
       <p class="small muted" id="gazeNote" style="margin-bottom:0"></p>
     </div>
-    <div class="row"><button class="btn" id="again">Grabar otra vez</button><span class="grow"></span><button class="btn ghost bad" id="del">Borrar video</button></div>
+    <div class="row">${script ? '<button class="btn" id="again">Grabar otra vez</button>' : ''}<span class="grow"></span><button class="btn ghost bad" id="del">Borrar video</button></div>
   </div>`;
-  $('#back').onclick = () => go(script ? '#/guion/' + script.id : '#/tomas');
+  $('#back').onclick = () => go(script ? '#/guion/' + script.id : '#/');
   $('#share').onclick = () => shareOrDownload(file).then((r) => r === 'downloaded' && toast('Descargado'));
-  $('#again').onclick = () => script ? go('#/prompter/' + script.id + '/grabar') : go('#/');
+  const ag = $('#again'); if (ag) ag.onclick = () => go('#/prompter/' + script.id + '/grabar');
   $('#del').onclick = async () => { if (!confirm('¿Borrar este video del equipo?')) return; if (take.blob) await idb.del('blobs', 'take-' + take.id); else await removeFile(take.name); await idb.del('takes', take.id); go(script ? '#/guion/' + script.id : '#/'); };
   const out = $('#outBox');
   const job = async (label, fn) => {
@@ -902,28 +923,89 @@ async function viewReview(id) {
   $('#partGo').onclick = () => { const mb = +$('#partMb').value, min = +$('#partMin').value; if (!mb && !min) return toast('Escribe MB o minutos por parte'); job('Dividiendo en partes…', (p) => splitParts(file, { mb: mb || null, maxSeconds: min ? min * 60 : null }, p)); };
   $('#audio').onclick = () => job('Sacando el audio…', (p) => audioOnly(file, p));
   $('#link').onclick = async () => { toast('Elige Drive en el menú: al terminar de subir, toca "Copiar enlace"', 5000); await shareOrDownload(file); };
+  // ----- nuevo video a partir de este -----
+  const saveDerived = async (outFile, extra = {}) => {
+    const info2 = await probe(outFile);
+    const t2 = { ...take, id: uid(), name: outFile.name, size: outFile.size, duration: info2.duration, created: Date.now(), blob: false, ...extra };
+    delete t2.hasDonor;
+    if (!(await getFile(outFile.name).catch(() => null))) { t2.blob = true; await idb.put('blobs', outFile, 'take-' + t2.id); }
+    const d = await idb.get('blobs', 'donor-' + take.id).catch(() => null);
+    if (d) { await idb.put('blobs', d, 'donor-' + t2.id); t2.hasDonor = true; }
+    await idb.put('takes', t2);
+    return t2;
+  };
+  const baseName = (file.name || take.name).replace(/( \((mirada corregida|sincronizado|\d+)\))*\.(mp4|mov|webm)$/i, '');
+  // ----- sincronía -----
+  const learnShift = (shift) => {
+    // si el video salió de esta app, aprendo el desfase de este teléfono para las próximas grabaciones
+    if (take.scriptId && take.avShift != null && Math.abs(shift) >= 0.03) {
+      settings.avShift = Math.max(-0.35, Math.min(0.25, (take.avShift || 0) + shift)); saveSettings();
+    }
+  };
+  $('#syncGo').onclick = () => job('Revisando voz y boca…', async (p, t) => {
+    t('Miro tus labios y escucho tu voz para ver si van juntos.');
+    const r = await measureSync(file, { maxSec: 40, onProgress: (x) => p(x * 0.6) });
+    if (!r || r.confidence < 0.45) throw new Error('No pude medirlo bien (hablas poco o no se ve bien la boca). Prueba a mano en "Ajustar a mano".');
+    const ms = Math.round(-r.shift * 1000);
+    if (Math.abs(r.shift) < 0.03) { learnShift(0); throw new Error('Está bien sincronizado: la diferencia es de ' + Math.abs(ms) + ' ms, no se nota.'); }
+    t(`Tu voz iba ${Math.abs(ms)} ms ${ms > 0 ? 'tarde' : 'adelantada'}. La pongo en su sitio.`);
+    const { file: f2 } = await shiftAudio(file, r.shift, await uniqueName(`${baseName} (sincronizado).mp4`), (x) => p(0.6 + x * 0.4));
+    learnShift(r.shift);
+    const t2 = await saveDerived(f2, { avShift: (take.avShift || 0) + r.shift });
+    setTimeout(() => { go('#/toma/' + t2.id); toast(`Listo: moví la voz ${Math.abs(ms)} ms`, 4000); }, 50);
+    return f2;
+  });
+  $('#syncManual').onclick = () => { const ms = +$('#syncMs').value; if (!ms) return toast('Escribe cuántos milisegundos'); job('Moviendo la voz…', async (p) => {
+    const { file: f2 } = await shiftAudio(file, ms / 1000, await uniqueName(`${baseName} (sincronizado).mp4`), p);
+    const t2 = await saveDerived(f2, { avShift: (take.avShift || 0) + ms / 1000 });
+    setTimeout(() => go('#/toma/' + t2.id), 50); return f2; }); };
   // ----- mirada -----
   const sl = (id, out, f) => { const el = $('#' + id); if (el) el.oninput = () => { $('#' + out).textContent = f(+el.value); }; };
   sl('gs', 'gsv', (v) => v + '%'); sl('gn', 'gnv', (v) => v + '%'); sl('gh', 'ghv', (v) => (v > 0 ? '+' : '') + v);
+  let gmode = 'hd';
+  $$('#gm button').forEach((b) => b.onclick = () => { gmode = b.dataset.v; $$('#gm button').forEach((x) => x.classList.toggle('on', x === b)); });
+  let donor = null;
+  const loadDonor = async () => { const st = await idb.get('blobs', 'donor-' + take.id).catch(() => null); donor = st ? await donorFromStore(st).catch(() => null) : null; };
+  await loadDonor();
+  const donorNote = () => { $('#donorNote').innerHTML = donor ? '<span class="ok">✓ Tengo una referencia de tus ojos mirando al lente.</span>' : 'Sin referencia: buscaré en el video un momento en que mires al lente. Para el mejor resultado, toma una referencia con la misma luz.'; };
+  donorNote();
+  $('#refGo').onclick = async () => {
+    const r = await referenceOverlay();
+    if (!r) return;
+    await idb.put('blobs', await donorToStore(r), 'donor-' + take.id);
+    take.hasDonor = true; await idb.put('takes', take);
+    donor = r; donorNote(); toast('Listo: guardé la referencia de tus ojos');
+  };
   let analysis = null;
   $('#gazeGo').onclick = () => job('Corrigiendo la mirada…', async (p, t) => {
     if (!analysis) {
-      t('Paso 1 de 2: busco tus ojos en cada cuadro. Lo hago aquí, sin subir nada.');
+      t('Paso 1 de 2: busco tus ojos y tu boca en cada cuadro. Lo hago aquí, sin subir nada.');
       await loadLandmarker();
       analysis = await analyzeVideo(file, (x) => p(x * 0.45));
     }
-    const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0 });
+    const useHd = gmode === 'hd';
+    const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0, hd: useHd });
     if (planRes.coverage < 0.3) throw new Error('Casi no encontré tu cara en el video; la corrección no serviría.');
-    t('Paso 2 de 2: muevo el iris y armo el video nuevo.');
-    const name = `${(file.name || take.name).replace(/( \(mirada corregida\))?\.mp4$/i, '')} (mirada corregida).mp4`;
-    const outFile = await renderCorrected(file, analysis, planRes, name, (x) => p(0.45 + x * 0.55));
-    const info2 = await probe(outFile);
-    const t2 = { ...take, id: uid(), name: outFile.name, size: outFile.size, duration: info2.duration, created: Date.now(), corrected: take.id, blob: false };
-    if (!(await getFile(outFile.name).catch(() => null))) { t2.blob = true; await idb.put('blobs', outFile, 'take-' + t2.id); }
-    await idb.put('takes', t2);
+    let d = null, notes = [];
+    if (useHd) {
+      d = donor || await pickDonorFromVideo(file, analysis, planRes).catch(() => null);
+      if (!d) { notes.push('No encontré un momento en que miraras al lente, así que usé el modo iris. Para el modo HD, toca "Tomar referencia de mis ojos".'); planRes.plan.forEach((x) => { if (x) x.hd = 0; }); }
+      else if (!donor) notes.push('Usé como referencia un momento del video en que mirabas al lente.');
+    }
+    let avShift = 0;
+    if ($('#gsync').checked) {
+      const ae = await audioEnvelope(file).catch(() => null);
+      const r = ae && lagFromSeries(analysis.frames.map((f) => ({ t: f.t, gap: f.m && f.m.mouth ? f.m.mouth.gap : null })), ae.env, ae.hop);
+      if (r && r.confidence >= 0.45) { const sh = -(r.lag - 0.04); if (Math.abs(sh) >= 0.03) { avShift = sh; notes.push(`También puse la voz en su sitio (iba ${Math.abs(Math.round(sh * 1000))} ms ${sh < 0 ? 'tarde' : 'adelantada'}).`); learnShift(sh); } }
+    }
+    t(d ? 'Paso 2 de 2: pongo tus ojos mirando al lente y armo el video nuevo.' : 'Paso 2 de 2: muevo el iris y armo el video nuevo.');
+    const outFile = await renderCorrected(file, analysis, planRes, await uniqueName(`${baseName} (mirada corregida).mp4`), (x) => p(0.45 + x * 0.55), { donor: d, avShift });
+    const t2 = await saveDerived(outFile, { corrected: take.id, avShift: (take.avShift || 0) + avShift });
+    if (notes.length) sessionStorage.setItem('gazeNote-' + t2.id, notes.join(' '));
     setTimeout(() => go('#/toma/' + t2.id), 50);
     return outFile;
   });
+  { const n = sessionStorage.getItem('gazeNote-' + take.id); if (n) { $('#gazeNote').textContent = n; toast(n, 6000); sessionStorage.removeItem('gazeNote-' + take.id); } }
   const cmp = $('#cmp');
   if (cmp) {
     const orig = await idb.get('takes', take.corrected);
@@ -937,6 +1019,63 @@ async function viewReview(id) {
     };
   }
   cleanup = () => URL.revokeObjectURL(url);
+}
+
+// Pantalla para tomar la referencia de los ojos: cámara frontal, mirar el lente 3 segundos.
+async function referenceOverlay() {
+  let st;
+  try { st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false }); }
+  catch (e) { toast(mediaError(e), 5000); if (e && e.name === 'NotAllowedError') permissionOverlay(); return null; }
+  const el = document.createElement('div'); el.className = 'overlay';
+  el.innerHTML = `<div class="box"><h3>Mira el lente de la cámara</h3><p>Con la misma luz del video. Quédate quieto 3 segundos, con los ojos abiertos y natural.</p>
+    <div class="test" style="margin:10px 0"><video muted playsinline autoplay style="transform:scaleX(-1)"></video></div>
+    <div class="progress"><i></i></div><div class="row" style="margin-top:10px"><button class="btn" id="rc-x">Cancelar</button><button class="btn primary grow" id="rc-go">Empezar</button></div></div>`;
+  document.body.appendChild(el);
+  const v = el.querySelector('video'); v.srcObject = st; await v.play().catch(() => {});
+  const done = (r) => { st.getTracks().forEach((t) => t.stop()); el.remove(); return r; };
+  return new Promise((resolve) => {
+    el.querySelector('#rc-x').onclick = () => resolve(done(null));
+    el.querySelector('#rc-go').onclick = async () => {
+      el.querySelector('#rc-go').disabled = true; el.querySelector('h3').textContent = 'Mira el lente… 3, 2, 1';
+      try {
+        await loadLandmarker();
+        const r = await captureReference(v, { seconds: 3, onTick: (x) => { el.querySelector('.progress i').style.width = Math.round(x * 100) + '%'; } });
+        if (!r) { toast('No vi bien tus ojos. Busca más luz y vuelve a intentarlo', 5000); return resolve(done(null)); }
+        resolve(done(r));
+      } catch (e) { console.error(e); toast('No pude tomar la referencia: ' + (e.message || e), 5000); resolve(done(null)); }
+    };
+  });
+}
+
+// Nombre de archivo que no pise otro ya guardado en la app.
+async function uniqueName(name) {
+  const m = name.match(/^(.*?)(\.[^.]+)?$/); const base = m[1], ext = m[2] || '.mp4';
+  for (let i = 1; i < 99; i++) {
+    const n = i === 1 ? base + ext : `${base} (${i})${ext}`;
+    if (!(await getFile(n).catch(() => null))) return n;
+  }
+  return `${base} ${uid().slice(0, 5)}${ext}`;
+}
+
+// Traer un video de la galería para usar las herramientas (mirada, sincronía, comprimir, partes…).
+async function importVideo(f) {
+  const ov = overlay('Abriendo tu video…', 'Lo copio dentro de la app para trabajar con él. No se sube a ningún lado.');
+  try {
+    const info = await probe(f);
+    if (!info.video) throw new Error('Ese archivo no tiene imagen.');
+    const id = uid();
+    const name0 = (f.name || 'Video').replace(/[\\/:*?"<>|]+/g, '').replace(/\.(mov|webm|mkv|m4v)$/i, '.mp4') || 'Video.mp4';
+    const name = await uniqueName(name0);
+    const take = { id, scriptId: null, imported: true, calib: null, name, created: Date.now(), duration: info.duration, size: f.size, width: info.video.width, height: info.video.height };
+    let stored = false;
+    try {
+      if (await canWritable()) { const h = await newFile(name); const w = await h.createWritable(); await w.write(f); await w.close(); stored = true; }
+    } catch (e) { console.warn(e); }
+    if (!stored) { take.blob = true; await idb.put('blobs', f, 'take-' + id); }
+    await idb.put('takes', take);
+    ov.close();
+    go('#/toma/' + id);
+  } catch (e) { ov.close(); toast('No pude abrir ese video: ' + (e.message || e), 6000); }
 }
 
 async function viewTakes() {
@@ -974,5 +1113,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();
