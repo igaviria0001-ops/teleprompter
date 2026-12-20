@@ -31,7 +31,8 @@ function nextTs(lm, t) { const last = tsState.get(lm) ?? -1; const ts = Math.max
 // Busca la cara cuadro por cuadro con el método que funcione en este equipo.
 // En algunos celulares el detector con GPU no lee bien los cuadros del video y no encuentra nada:
 // entonces pruebo pasándole la imagen como píxeles y, si tampoco, con el procesador (CPU).
-export async function detectFrames(file, { longSide = 720, maxSec = Infinity, onProgress = () => {}, timestamps = null, onFrame = null, onReset = null } = {}) {
+export const ANALYSIS_VERSION = 3; // 3: reloj del detector corregido (antes los ojos iban 1-2 cuadros tarde al mover la cabeza)
+export async function detectFrames(file, { longSide = 720, maxSec = Infinity, onProgress = () => {}, timestamps = null, onFrame = null, onReset = null, shouldStop = null } = {}) {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const track = await input.getPrimaryVideoTrack();
   const dur = await input.computeDuration();
@@ -56,6 +57,7 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
     for await (const wc of iter) {
       if (!wc) continue;
       checkCancel();
+      if (shouldStop && shouldStop()) { const e = new Error('Cancelado (análisis de fondo)'); e.name = 'Cancelled'; throw e; }
       if (wc.timestamp <= lastT + 1e-4) continue;
       lastT = wc.timestamp;
       let m = null;
@@ -86,45 +88,13 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
     }
     if (retry) continue;
     if (found / Math.max(1, tried) < 0.3 && mi < modes.length - 1) continue;
-    return { frames, W, H, aw, ah, duration: dur, method: mode.d + (mode.px ? '-px' : '') };
+    return { v: ANALYSIS_VERSION, frames, W, H, aw, ah, duration: dur, method: mode.d + (mode.px ? '-px' : '') };
   }
   throw new Error('No pude encontrar tu cara en el video. Revisa que se vea de frente y con luz.');
 }
 
-// Índices de MediaPipe Face Mesh (478 puntos, con iris).
-const EYES = [
-  { name: 'R', outer: 33, inner: 133, up: 159, down: 145, iris: 468, ring: [469, 470, 471, 472], blink: 'eyeBlinkRight' },
-  { name: 'L', outer: 263, inner: 362, up: 386, down: 374, iris: 473, ring: [474, 475, 476, 477], blink: 'eyeBlinkLeft' },
-];
-
-// Medidas de un cuadro en píxeles de la imagen analizada (w × h).
-export function measure(result, w, h) {
-  const lm = result.faceLandmarks && result.faceLandmarks[0];
-  if (!lm) return null;
-  const P = (i) => ({ x: lm[i].x * w, y: lm[i].y * h });
-  const bs = {};
-  const cats = result.faceBlendshapes && result.faceBlendshapes[0] && result.faceBlendshapes[0].categories;
-  if (cats) for (const c of cats) bs[c.categoryName] = c.score;
-  const eyes = EYES.map((E) => {
-    const o = P(E.outer), n = P(E.inner), u = P(E.up), d = P(E.down), c = P(E.iris);
-    const cx = (o.x + n.x) / 2, cy = (o.y + n.y) / 2;
-    let ax = n.x - o.x, ay = n.y - o.y; const width = Math.hypot(ax, ay) || 1; ax /= width; ay /= width;
-    if (E.name === 'L') { ax = -ax; ay = -ay; } // eje x siempre hacia la derecha de la imagen
-    const nx = -ay, ny = ax; // eje y hacia abajo en la imagen
-    const rel = (p) => ({ x: ((p.x - cx) * ax + (p.y - cy) * ay) / width, y: ((p.x - cx) * nx + (p.y - cy) * ny) / width });
-    const iris = rel(c);
-    const ringR = E.ring.reduce((a, i) => a + Math.hypot(P(i).x - c.x, P(i).y - c.y), 0) / E.ring.length;
-    const up = rel(u), down = rel(d);
-    return { cx, cy, ax, ay, width, iris, irisR: ringR / width, up: up.y, down: down.y, blink: bs[E.blink] ?? 0 };
-  });
-  // posición de la cabeza aproximada: nariz respecto al centro de los ojos, en anchos de cara
-  const nose = P(1), le = P(33), re = P(263);
-  const faceW = Math.hypot(re.x - le.x, re.y - le.y) || 1;
-  const head = { x: (nose.x - (le.x + re.x) / 2) / faceW, y: (nose.y - (le.y + re.y) / 2) / faceW };
-  // boca: apertura entre labios internos (13 arriba, 14 abajo) en anchos de cara, y jawOpen del modelo
-  const mouth = { gap: Math.hypot(P(14).x - P(13).x, P(14).y - P(13).y) / faceW, jaw: bs.jawOpen ?? 0 };
-  return { eyes, head, mouth };
-}
+import { measure } from './face.js';
+export { measure };
 
 // Combina los dos ojos en una sola mirada (promedio de desplazamientos normalizados).
 function gazeOf(m) { return { x: (m.eyes[0].iris.x + m.eyes[1].iris.x) / 2, y: (m.eyes[0].iris.y + m.eyes[1].iris.y) / 2 }; }
@@ -177,8 +147,8 @@ export class LiveCalibrator {
 
 // ---------- Análisis del video ----------
 export async function __lmForTest() { return loadLandmarker(); }
-export async function analyzeVideo(file, onProgress = () => {}) {
-  return detectFrames(file, { longSide: 720, onProgress });
+export async function analyzeVideo(file, onProgress = () => {}, { shouldStop = null } = {}) {
+  return detectFrames(file, { longSide: 720, onProgress, shouldStop });
 }
 
 // Filtro de fase cero (adelante y atrás): quita el temblor sin retraso.
@@ -243,6 +213,18 @@ function planOnce(an, opts) {
   const spreadX = ST ? ST.spreadX : Math.max(0.03, quant(Array.from(gx).map((v) => Math.abs(v - textC.x)), 0.9));
   const spreadY = ST ? ST.spreadY : Math.max(0.025, quant(Array.from(gy).map((v) => Math.abs(v - textC.y)), 0.9));
   const k = opts.naturalness ?? 0.12, S = opts.strength ?? 1;
+  // rapidez del ojo en la imagen (anchos de ojo por segundo); miro un poco antes y después para bajar la corrección
+  // antes de que empiece el movimiento y no subirla hasta que termine
+  const cxs = fill((m) => (m.eyes[0].cx + m.eyes[1].cx) / 2), cys = fill((m) => (m.eyes[0].cy + m.eyes[1].cy) / 2);
+  const ews = fill((m) => Math.max(1, (m.eyes[0].width + m.eyes[1].width) / 2));
+  const spd = new Float64Array(n);
+  for (let i = 1; i < n; i++) spd[i] = Math.hypot(cxs[i] - cxs[i - 1], cys[i] - cys[i - 1]) / ews[i] / Math.max(0.01, F[i].t - F[i - 1].t);
+  const MV_LO = 2.5, MV_HI = 7, MV_FLOOR = 0.4;
+  const motion = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let mx = 0; for (let j = Math.max(1, i - 3); j <= Math.min(n - 1, i + 4); j++) mx = Math.max(mx, spd[j]);
+    motion[i] = MV_FLOOR + (1 - MV_FLOOR) * clamp01((MV_HI - mx) / (MV_HI - MV_LO));
+  }
   const out = new Array(n);
   let w = 0;
   for (let i = 0; i < n; i++) {
@@ -256,6 +238,7 @@ function planOnce(an, opts) {
     // mirada lejos del texto (a propósito): apagar
     const off = Math.max(Math.abs(sx[i] - textC.x) / (spreadX * 2.2), Math.abs(sy[i] - textC.y) / (spreadY * 2.2));
     want *= clamp01((1.6 - off) / 0.6);
+    want *= motion[i];
     // velocidad parecida al ojo: ~200 ms para encender o apagar
     const rate = dt / (want < w ? 0.06 : 0.2); w += Math.max(-rate, Math.min(rate, want - w)); // se apaga rápido (parpadeo), vuelve suave
     if (!valid[i]) { out[i] = null; continue; }
@@ -342,7 +325,7 @@ void main(){
         s0.y = clamp(s0.y, up * spx + lb * 1.2, dn * spx - 0.03);
         vec3 iris = T(s0, eA[k], W);
         vec3 col = mix(base, iris, ai);
-        float am = smoothstep(yU2 + lb * 0.7, yU2 + lb * 1.3, q.y) * smoothstep(yD + 0.01, yD - 0.025, q.y) * smoothstep(0.5, 0.42, abs(q.x));
+        float am = smoothstep(yU2 + lb * 0.9, yU2 + lb * 1.55, q.y) * smoothstep(yD + 0.01, yD - 0.025, q.y) * smoothstep(0.5, 0.42, abs(q.x));
         ec += col * am; ew += am;
       }
     }
@@ -353,7 +336,7 @@ void main(){
       float px = clamp(1. - 4. * q.x * q.x, 0., 1.);
       float yU = up * px, yD = dn * px;
       float lb = max(0.035, 0.22 * (dn - up)) * px;
-      float mH = smoothstep(yU + lb * 0.45, yU + lb * 1.15, q.y) * smoothstep(yD + 0.012, yD - 0.022, q.y) * smoothstep(0.5, 0.41, abs(q.x)) * wd;
+      float mH = smoothstep(yU + lb * 0.7, yU + lb * 1.45, q.y) * smoothstep(yD + 0.012, yD - 0.022, q.y) * smoothstep(0.5, 0.41, abs(q.x)) * wd;
       if (mH > 0.001) {
         vec2 qd = q - dC[k].xy;
         float st = 0.014;
@@ -655,3 +638,24 @@ export async function previewFrames(file, an, planRes, idxs, { donor = null } = 
   return out;
 }
 
+
+// Para pruebas: serie de posiciones de los ojos con un detector nuevo en el modo pedido (IMAGE o VIDEO, y separación del reloj).
+export async function landmarkSeries(file, { mode = 'VIDEO', spacing = null, maxSec = 20, delegate = 'GPU' } = {}) {
+  const { FaceLandmarker, FilesetResolver } = await import('@mediapipe/tasks-vision');
+  const fileset = await FilesetResolver.forVisionTasks(new URL('mediapipe/', location.href).href);
+  const lm = await FaceLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: 'models/face_landmarker.task', delegate }, runningMode: mode, numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: 0.4, minTrackingConfidence: 0.4 });
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack();
+  const W = track.displayWidth, H = track.displayHeight; const sc = Math.min(1, 720 / Math.max(W, H));
+  const aw = Math.round((W * sc) / 2) * 2, ah = Math.round((H * sc) / 2) * 2;
+  const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2 });
+  const out = []; let n = 0; const t0 = performance.now();
+  for await (const wc of sink.canvases(undefined, maxSec)) {
+    const r = mode === 'IMAGE' ? lm.detect(wc.canvas) : lm.detectForVideo(wc.canvas, spacing ? 1000 + n * spacing : 1000 + Math.round(wc.timestamp * 1000));
+    n++;
+    const m = measure(r, aw, ah);
+    out.push(m ? [wc.timestamp, m.eyes[0].cx, m.eyes[0].cy, m.eyes[1].cx, m.eyes[1].cy, m.eyes[0].up, m.eyes[0].down] : [wc.timestamp, null]);
+  }
+  lm.close();
+  return { ms: Math.round(performance.now() - t0), series: out };
+}

@@ -18,7 +18,7 @@ import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js'
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
 import { measureSync, lagFromSeries } from './sync.js';
-import { detectFrames, loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, __lmForTest, donorToStore, donorFromStore, captureReference } from './gaze.js';
+import { landmarkSeries, detectFrames, ANALYSIS_VERSION, loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, __lmForTest, donorToStore, donorFromStore, captureReference } from './gaze.js';
 
 const app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -77,6 +77,41 @@ async function saveScript(s) { s.updated = Date.now(); await idb.put('scripts', 
 
 // ---------------- router ----------------
 let cleanup = null;
+// ---------- análisis de los ojos en segundo plano (mientras ves la toma) ----------
+let pre = null; // { id, promise, progress, running, stop }
+const onTake = (id) => location.hash.split('/')[1] === 'toma' && location.hash.split('/')[2] === String(id);
+async function getAnalysis(id) {
+  const a = await idb.get('blobs', 'an-' + id).catch(() => null);
+  return a && a.v >= ANALYSIS_VERSION ? a : null;
+}
+async function startPreAnalysis(take, file, note) {
+  if (pre && pre.id === take.id) { // ya está en marcha o terminó
+    if (pre.running) note('Ya estoy buscando tus ojos en este video para que corregir la mirada tarde menos…');
+    return;
+  }
+  if (pre && pre.running) pre.stop = true; // era de otro video
+  if (await getAnalysis(take.id)) return;
+  const me = { id: take.id, progress: 0, running: true, stop: false };
+  pre = me;
+  await new Promise((r) => setTimeout(r, 1500)); // que primero cargue la pantalla y el video
+  if (me.stop || document.querySelector('.overlay') || !onTake(take.id)) { me.running = false; if (pre === me) pre = null; return; }
+  const show = () => { if (onTake(take.id) && me.running) { const el = document.getElementById('preNote'); if (el) el.textContent = `Ya voy buscando tus ojos en este video para que corregir la mirada tarde menos (${Math.round(me.progress * 100)}%).`; } };
+  me.promise = (async () => {
+    try {
+      await loadLandmarker();
+      const a = await analyzeVideo(file, (x) => { me.progress = Math.max(me.progress, Math.min(0.99, Math.max(0, x))); }, { shouldStop: () => me.stop });
+      await idb.put('blobs', a, 'an-' + take.id).catch(() => {});
+      return a;
+    } finally { me.running = false; }
+  })();
+  const iv = setInterval(show, 1000); show();
+  me.promise.then(() => { const el = document.getElementById('preNote'); if (el && onTake(take.id)) el.textContent = 'Listo: ya busqué tus ojos en este video. Corregir la mirada será más rápido.'; })
+    .catch(() => { if (pre === me) pre = null; const el = document.getElementById('preNote'); if (el) el.textContent = ''; })
+    .finally(() => clearInterval(iv));
+}
+// si vas a grabar o a otra pantalla que use la cámara, dejo libre el equipo
+window.addEventListener('hashchange', () => { if (pre && pre.running && !onTake(pre.id)) pre.stop = true; });
+
 async function route() {
   if (cleanup) { try { await cleanup(); } catch (e) { console.warn(e); } cleanup = null; }
   const h = location.hash.replace(/^#\/?/, '');
@@ -992,6 +1027,7 @@ async function viewReview(id) {
       <label class="switch" style="margin-top:6px"><span>Corregir también la sincronía de voz y boca</span><input type="checkbox" id="gsync" checked></label>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="gazeGo">Corregir mirada</button>${take.corrected ? '<button class="btn" id="cmp">Ver el original</button>' : ''}</div>
       <p class="small muted" id="gazeNote" style="margin-bottom:0"></p>
+      <p class="small muted" id="preNote" style="margin:4px 0 0"></p>
     </div>
     <div class="row">${script ? '<button class="btn" id="again">Grabar otra vez</button>' : ''}<span class="grow"></span><button class="btn ghost bad" id="del">Borrar video</button></div>
   </div>`;
@@ -1060,7 +1096,7 @@ async function viewReview(id) {
   };
   $('#syncGo').onclick = () => job('Revisando voz y boca…', async (p, t) => {
     t('Miro tus labios y escucho tu voz para ver si van juntos.');
-    const anStored = await idb.get('blobs', 'an-' + take.id).catch(() => null);
+    const anStored = await getAnalysis(take.id);
     const r = await measureSync(file, { maxSec: 40, frames: anStored ? anStored.frames : null, onProgress: (x) => p(x * 0.6) });
     if (!r || r.confidence < 0.45) throw new Error('No pude medirlo bien (hablas poco o no se ve bien la boca). Prueba a mano en "Ajustar a mano".');
     const ms = Math.round(-r.shift * 1000);
@@ -1096,8 +1132,16 @@ async function viewReview(id) {
     donor = r; donorNote(); toast('Listo: guardé la referencia de tus ojos');
   };
   let analysis = null;
+  // mientras ves el video, ya voy buscando tus ojos en cada cuadro: así "Corregir mirada" luego solo arma el video
+  const preNote = (txt) => { const el = $('#preNote'); if (el) el.textContent = txt; };
+  if (!take.corrected) startPreAnalysis(take, file, preNote);
   $('#gazeGo').onclick = () => job('Corrigiendo la mirada…', async (p, t) => {
-    if (!analysis) analysis = await idb.get('blobs', 'an-' + take.id).catch(() => null);
+    if (!analysis) analysis = await getAnalysis(take.id);
+    if (!analysis && pre && pre.id === take.id && pre.running) {
+      t('Paso 1 de 2: termino de buscar tus ojos (ya lo había empezado mientras veías el video).');
+      const iv = setInterval(() => p(pre.progress * 0.45), 300);
+      try { analysis = await pre.promise; } catch (e) { analysis = null; } finally { clearInterval(iv); }
+    }
     if (!analysis) {
       t('Paso 1 de 2: busco tus ojos y tu boca en cada cuadro. Lo hago aquí, sin subir nada.');
       await loadLandmarker();
@@ -1260,5 +1304,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { beginJob, notifyDone, detectFrames, decodeTo16k, syllableNuclei, vocalOnset, speechSegments, karaokeTimes, lineTempos, rebuildGuideMap, cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { landmarkSeries, preAnalysis: () => pre, beginJob, notifyDone, detectFrames, decodeTo16k, syllableNuclei, vocalOnset, speechSegments, karaokeTimes, lineTempos, rebuildGuideMap, cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();
