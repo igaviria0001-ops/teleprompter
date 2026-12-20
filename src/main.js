@@ -1,9 +1,14 @@
 // Teleprompter de discursos: interfaz y flujo completo.
-import { parseScript, buildPlan, cleanPastedText, detectLang, fmtTime, wordCount, MARK_HELP, grammarFor } from './script.js';
+import { parseScript, buildPlan, cleanPastedText, detectLang, fmtTime, wordCount, MARK_HELP, grammarFor, LANGS } from './script.js';
+
+// Idioma: s.lang es el idioma en que se canta o se habla; s.written dice si la letra está escrita de verdad o como suena en español.
+const textLang = (s) => (s.written === 'fonetica' && s.lang !== 'es' ? 'es' : (s.lang || 'es'));
+const parseFor = (s, text = s.text) => parseScript(text, textLang(s), { speak: s.lang || 'es' });
 import { mapFromRun } from './align.js';
 import { Prompter } from './prompter.js';
 import { MicGraph, syllableNuclei, vocalOnset, speechSegments } from './audio.js';
 import { karaokeTimes, lineTempos } from './karaoke.js';
+import { beginJob, notifyDone, notificationsOn } from './background.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
 import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio, cleanStart } from './exporter.js';
 import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
@@ -12,7 +17,7 @@ import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js'
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
 import { measureSync, lagFromSeries } from './sync.js';
-import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, __lmForTest, donorToStore, donorFromStore, captureReference } from './gaze.js';
+import { detectFrames, loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer, pickDonorFromVideo, scaleMeasure, previewFrames, __lmForTest, donorToStore, donorFromStore, captureReference } from './gaze.js';
 
 const app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -114,7 +119,7 @@ async function viewHome() {
     <div class="sec-t"><h3>Tus guiones</h3>${scripts.length ? `<span>${scripts.length}</span>` : ''}</div>
     <div class="list" id="scripts">
       ${scripts.length ? scripts.map((s) => {
-        const p = parseScript(s.text, s.lang);
+        const p = parseFor(s);
         return `<button class="script-card" data-id="${s.id}">
           <div class="grow">
             <div class="t">${esc(s.title || 'Sin título')}</div>
@@ -311,7 +316,11 @@ async function viewEditor(id) {
       <label class="btn">Importar texto<input type="file" id="importTxt" accept=".txt,.md,text/plain" hidden></label>
       <button class="btn" id="clean">Limpiar texto</button>
       <span class="grow"></span>
-      <select id="lang" style="width:auto;min-height:38px;padding:6px 10px"><option value="es">Español</option><option value="en">Inglés</option></select>
+      <select id="lang" aria-label="Idioma en que se canta o se habla" style="width:auto;min-height:38px;padding:6px 10px">${Object.entries(LANGS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+    </div>
+    <div class="card hide" id="writtenRow" style="margin:10px 0 0;padding:12px 14px">
+      <div class="small" style="margin-bottom:8px"><b>¿Cómo está escrita la letra?</b> <span id="writtenHint" class="muted"></span></div>
+      <div class="seg" id="writtenSeg"><button data-v="real">Como es en <span class="lname"></span></button><button data-v="fonetica">Como suena en español</button></div>
     </div>
     <div class="paper"><textarea class="script" id="text" placeholder="Pega aquí lo que vas a decir.&#10;&#10;Deja una línea vacía entre párrafos. Las marcas de abajo son opcionales: el texto sigue tu voz solo.">${esc(s.text)}</textarea></div>
     <div class="marks" id="marks">
@@ -343,19 +352,38 @@ async function viewEditor(id) {
   langSel.value = s.lang || 'es';
   let saveT = 0, langTouched = !!s.langManual;
   const persistNow = async () => { s.text = ta.value; s.title = title.value.trim(); s.lang = langSel.value; s.langManual = langTouched; await saveScript(s); };
+  // letra real o fonética (solo tiene sentido si se canta en inglés o francés)
+  const renderWritten = () => {
+    const l = langSel.value; const row = $('#writtenRow');
+    row.classList.toggle('hide', l === 'es');
+    $('.lname', row).textContent = (LANGS[l] || '').toLowerCase();
+    const w = s.written === 'fonetica' ? 'fonetica' : 'real';
+    $$('#writtenSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === w));
+    $('#writtenHint').textContent = w === 'fonetica' ? `Escucharé el audio en ${(LANGS[l] || '').toLowerCase()} y lo compararé con cómo lo escribiste.` : '';
+  };
+  const autoWritten = () => {
+    // si el texto está en español pero se canta en otro idioma, seguramente es la letra fonética
+    if (s.writtenManual || langSel.value === 'es' || ta.value.length < 40) return;
+    const w = detectLang(ta.value) === 'es' ? 'fonetica' : 'real';
+    if (w !== (s.written || 'real')) { s.written = w; if (s.guideMap) s.guideStale = true; }
+  };
+  let renderGuideRef = null;
+  $$('#writtenSeg button').forEach((b) => b.onclick = () => { s.written = b.dataset.v; s.writtenManual = true; if (s.guideMap) s.guideStale = true; renderWritten(); schedule(); if (renderGuideRef) renderGuideRef(); });
+  renderWritten();
   const schedule = () => { clearTimeout(saveT); saveT = setTimeout(persistNow, 400); renderStats(); };
   const renderStats = () => {
-    const p = parseScript(ta.value, langSel.value);
+    const p = parseFor({ ...s, lang: langSel.value }, ta.value);
     const plan = buildPlan(p, settings.wpm);
     $('#stats').innerHTML = `<span class="pill"><b>${p.words.length}</b>&nbsp;palabras</span><span class="pill">≈&nbsp;<b>${fmtTime(plan.total)}</b>&nbsp;a ${settings.wpm} por minuto</span>`;
   };
   ta.addEventListener('input', () => {
-    if (!langTouched && ta.value.length > 80) { const l = detectLang(ta.value); if (l !== langSel.value) langSel.value = l; }
+    if (!langTouched && ta.value.length > 80) { const l = detectLang(ta.value); if (l !== langSel.value) { langSel.value = l; renderWritten(); } }
     if (s.guideMap) s.guideStale = true; if (s.learned) s.learnedStale = true;
+    const before = s.written; autoWritten(); if (s.written !== before) renderWritten();
     schedule();
   });
   title.addEventListener('input', schedule);
-  langSel.onchange = () => { langTouched = true; schedule(); };
+  langSel.onchange = () => { langTouched = true; if (s.guideMap) s.guideStale = true; s.lang = langSel.value; autoWritten(); renderWritten(); schedule(); if (renderGuideRef) renderGuideRef(); };
   renderStats();
   $('#back').onclick = async () => { await persistNow(); go('#/'); };
   $('#del').onclick = async () => { if (confirm('¿Borrar este guion?')) { await idb.del('scripts', s.id); await idb.del('blobs', 'guide-' + s.id).catch(() => {}); go('#/'); } };
@@ -406,19 +434,32 @@ async function viewEditor(id) {
         <button class="btn small primary" id="galign">${gm ? 'Volver a sacar los tiempos' : 'Sacar los tiempos de la letra'}</button>
         ${gm ? '<button class="btn small" id="gkaraoke">Escuchar con la letra</button>' : ''}
       </div>
-      ${gm && gm.unitTimes ? lyricStartBox(gm) : ''}${gm && !gm.karaoke ? '<p class="small muted">Vuelve a sacar los tiempos para el karaoke nuevo: tiempos por sílaba, cuenta atrás y partes rápidas o lentas.</p>' : ''}`;
+      ${gm && gm.unitTimes ? lyricStartBox(gm) : ''}${gm && !gm.karaoke ? '<p class="small muted">Vuelve a sacar los tiempos para el karaoke nuevo: tiempos por sílaba, cuenta atrás y partes rápidas o lentas.</p>' : ''}
+      ${gm && !s.guideStale && gm.method === 'voz' && gm.coverage < 0.3 && !gm.phonetic ? `<div class="card" id="askPhon" style="margin:12px 0 0;padding:12px 14px;border-color:rgba(255,181,71,.35)">
+        <div class="small"><b>Reconocí pocas palabras.</b> ¿La letra está escrita como suena en español, para una canción en otro idioma?</div>
+        <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">
+          <button class="btn small" data-phon="en">Sí, se canta en inglés</button><button class="btn small" data-phon="fr">Sí, se canta en francés</button>
+          <button class="btn small ghost" data-phon="no">No, es la letra real</button></div></div>` : ''}`;
     const st = $('#gstate');
+    $$('[data-phon]').forEach((b) => b.onclick = async () => {
+      const v = b.dataset.phon;
+      if (v === 'no') { $('#askPhon').remove(); return; }
+      s.lang = v; s.written = 'fonetica'; s.writtenManual = true; langTouched = true; langSel.value = v; renderWritten();
+      await persistNow(); toast('Listo: vuelvo a sacar los tiempos escuchando el audio en ' + LANGS[v].toLowerCase());
+      renderGuide(blob); $('#galign') && $('#galign').click();
+    });
     if (gm) {
       const pct = Math.round(gm.coverage * 100);
+      const how = gm.phonetic ? `Letra fonética, audio en ${(LANGS[gm.speak] || '').toLowerCase()}: ubiqué el ${pct}% de las palabras por su sonido` : null;
       st.innerHTML = gm.method === 'voz'
-        ? `<span class="${pct >= 70 ? 'ok' : 'warn'}">Tiempos listos: reconocí el ${pct}% de las palabras</span>${gm.karaoke ? ' y emparejé cada sílaba con el audio' : ' y el resto lo estimé por sílabas'}. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
-        : gm.karaoke ? `<span class="ok">Tiempos listos: emparejé cada sílaba de la letra con el audio</span>. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
-        : `<span class="warn">Tiempos estimados por pausas y sílabas</span>. Duración ${fmtTime(gm.duration)}.`;
+        ? `<span class="${pct >= 70 || (gm.karaoke && pct >= 30) ? 'ok' : 'warn'}">${how || `Tiempos listos: reconocí el ${pct}% de las palabras`}</span>${gm.karaoke ? ' y emparejé cada sílaba con el audio' : ' y el resto lo estimé por sílabas'}. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto o el idioma; vuelve a sacar los tiempos.</span>' : ''}`
+        : gm.karaoke ? `<span class="ok">Tiempos listos: emparejé cada sílaba de la letra con el audio</span>. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto o el idioma; vuelve a sacar los tiempos.</span>' : ''}`
+        : `<span class="warn">Tiempos estimados por pausas y sílabas</span>. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto o el idioma; vuelve a sacar los tiempos.</span>' : ''}`;
     } else st.innerHTML = '<span class="muted">Aún no tiene tiempos. Asegúrate de que la letra de arriba sea la del audio.</span>';
     $('#gdel').onclick = async () => { await idb.del('blobs', 'guide-' + s.id); s.guide = null; delete s.guideMap; await saveScript(s); renderGuide(); };
     $('#galign').onclick = async () => {
       await persistNow();
-      const parsed = parseScript(s.text, s.lang);
+      const parsed = parseFor(s);
       if (parsed.words.length < 3) return toast('Primero pega la letra del discurso');
       const b = blob || await idb.get('blobs', 'guide-' + s.id);
       const prog = $('#gprog'); prog.classList.remove('hide');
@@ -435,7 +476,7 @@ async function viewEditor(id) {
     if (gm && gm.unitTimes) {
       const setStart = async (t) => {
         t = Math.max(0, Math.min((gm.duration || 0) - 0.5, t));
-        const parsed = parseScript(s.text, s.lang);
+        const parsed = parseFor(s);
         s.guideMap = rebuildGuideMap(parsed, gm, t); await saveScript(s); stopAu(); renderGuide(blob);
       };
       const cur = () => (s.guideMap.lyricStart ?? s.guideMap.start[0]);
@@ -458,10 +499,11 @@ async function viewEditor(id) {
   let guideAu = null, guideStopT = 0;
   const stopAu = () => { clearTimeout(guideStopT); if (guideAu) guideAu.pause(); };
   renderGuide(guideBlob);
+  renderGuideRef = () => renderGuide(guideBlob);
 
   const launch = async (rec) => {
     await persistNow();
-    if (parseScript(ta.value, langSel.value).words.length < 1) return toast('Escribe o pega el texto primero');
+    if (parseFor(s, ta.value).words.length < 1) return toast('Escribe o pega el texto primero');
     try { await document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }); } catch (e) { /* no pasa nada */ }
     go('#/prompter/' + s.id + (rec ? '/grabar' : ''));
   };
@@ -488,7 +530,7 @@ const MODES = [
 async function viewPrompter(id, recordMode) {
   const s = await getScript(id);
   if (!s) return go('#/');
-  const parsed = parseScript(s.text, s.lang);
+  const parsed = parseFor(s);
   const plan = buildPlan(parsed, settings.wpm);
   const guideBlob = s.guide ? await idb.get('blobs', 'guide-' + s.id).catch(() => null) : null;
   const guideMap = s.guideMap && !s.guideStale && s.guideMap.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.guideMap.start), end: s.guideMap.end && s.guideMap.end.length === parsed.words.length ? Float64Array.from(s.guideMap.end) : null } : null;
@@ -575,11 +617,12 @@ async function viewPrompter(id, recordMode) {
 
   async function startVoice() {
     if (recog || !mic) return;
-    if (!(await modelAvailable(parsed.lang))) { setStatus('Modo voz por silencio (el reconocedor no está en este servidor)'); return; }
+    if (!(await modelAvailable(parsed.speak))) { setStatus('Modo voz por silencio (el reconocedor no está en este servidor)'); return; }
     try {
-      const model = await getModel(parsed.lang, setStatus);
+      const model = await getModel(parsed.speak, setStatus);
       if (!alive) return;
-      const matcher = new LiveMatcher(parsed.units, parsed.lang);
+      // letra fonética: escucho libre en el idioma que se canta y comparo por sonidos
+      const matcher = new LiveMatcher(parsed.units, parsed.heardKey, { loose: parsed.phonetic });
       const u0 = parsed.units.findIndex((x) => x.wi >= Math.floor(P.p));
       matcher.reset(u0 < 0 ? 0 : u0);
       P.matcher = matcher;
@@ -882,7 +925,7 @@ function overlay(title, text) {
   const el = document.createElement('div'); el.className = 'overlay';
   el.innerHTML = `<div class="box"><div class="spinner"></div><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
   document.body.appendChild(el);
-  return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, close: () => el.remove() };
+  return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, note: (t) => { const n = document.createElement('p'); n.className = 'small muted'; n.style.marginTop = '12px'; n.textContent = t; el.querySelector('.box').appendChild(n); }, close: () => el.remove() };
 }
 
 // ---------------- revisión y exportación ----------------
@@ -952,17 +995,20 @@ async function viewReview(id) {
   $('#back').onclick = () => go(script ? '#/guion/' + script.id : '#/');
   $('#share').onclick = () => shareOrDownload(file).then((r) => r === 'downloaded' && toast('Descargado'));
   const ag = $('#again'); if (ag) ag.onclick = () => go('#/prompter/' + script.id + '/grabar');
-  $('#del').onclick = async () => { if (!confirm('¿Borrar este video del equipo?')) return; if (take.blob) await idb.del('blobs', 'take-' + take.id); else await removeFile(take.name); await idb.del('takes', take.id); go(script ? '#/guion/' + script.id : '#/'); };
+  $('#del').onclick = async () => { if (!confirm('¿Borrar este video del equipo?')) return; if (take.blob) await idb.del('blobs', 'take-' + take.id); else await removeFile(take.name); idb.del('blobs', 'an-' + take.id).catch(() => {}); await idb.del('takes', take.id); go(script ? '#/guion/' + script.id : '#/'); };
   const out = $('#outBox');
   const job = async (label, fn) => {
+    const bg = beginJob(label.replace(/…$/, ''));
     const ov = overlay(label, 'Lo hago aquí mismo en tu equipo, sin subir nada.');
+    ov.note('Puedes salir de la app: sigo trabajando' + ('Notification' in window && Notification.permission !== 'denied' ? ' y te aviso con una notificación cuando termine.' : '.') + ' Solo no la cierres desde las apps recientes.');
     try {
-      const res = await fn((p) => ov.progress(p), (t) => ov.text(t));
-      ov.close();
+      const res = await fn((p) => { ov.progress(p); bg.progress(p); }, (t) => ov.text(t));
+      ov.close(); bg.end();
+      setTimeout(() => notifyDone('Listo: ' + label.replace(/…$/, '').toLowerCase().replace(/^\w/, (c) => c.toUpperCase()), 'Toca para ver el video.', location.hash), 200);
       const files = Array.isArray(res) ? res : [res.file || res];
       out.innerHTML = files.map((f, i) => `<div class="item" style="margin-bottom:6px"><div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${fmtSize(f.size)}</div></div><button class="btn small primary" data-i="${i}">Guardar</button></div>`).join('');
       $$('[data-i]', out).forEach((b) => b.onclick = () => shareOrDownload(files[+b.dataset.i]));
-    } catch (e) { ov.close(); console.error(e); toast(e.message || String(e), 6000); }
+    } catch (e) { ov.close(); bg.end(); console.error(e); toast(e.message || String(e), 6000); notifyDone('No pude terminar', e.message || String(e), location.hash); }
   };
   const doMb = (mb) => { if (!(mb >= 2)) return toast('Escribe un peso de al menos 2 MB'); if (file.size <= mb * 1e6) return toast(`Ya pesa ${fmtSize(file.size)}: cabe sin comprimir`); job(`Comprimiendo a ${mb} MB…`, (p, t) => compressToSize(file, mb, p, t)); };
   $$('#mbChips [data-mb]').forEach((b) => b.onclick = () => doMb(+b.dataset.mb));
@@ -992,7 +1038,8 @@ async function viewReview(id) {
   };
   $('#syncGo').onclick = () => job('Revisando voz y boca…', async (p, t) => {
     t('Miro tus labios y escucho tu voz para ver si van juntos.');
-    const r = await measureSync(file, { maxSec: 40, onProgress: (x) => p(x * 0.6) });
+    const anStored = await idb.get('blobs', 'an-' + take.id).catch(() => null);
+    const r = await measureSync(file, { maxSec: 40, frames: anStored ? anStored.frames : null, onProgress: (x) => p(x * 0.6) });
     if (!r || r.confidence < 0.45) throw new Error('No pude medirlo bien (hablas poco o no se ve bien la boca). Prueba a mano en "Ajustar a mano".');
     const ms = Math.round(-r.shift * 1000);
     if (Math.abs(r.shift) < 0.03) { learnShift(0); throw new Error('Está bien sincronizado: la diferencia es de ' + Math.abs(ms) + ' ms, no se nota.'); }
@@ -1026,10 +1073,13 @@ async function viewReview(id) {
   };
   let analysis = null;
   $('#gazeGo').onclick = () => job('Corrigiendo la mirada…', async (p, t) => {
+    if (!analysis) analysis = await idb.get('blobs', 'an-' + take.id).catch(() => null);
     if (!analysis) {
       t('Paso 1 de 2: busco tus ojos y tu boca en cada cuadro. Lo hago aquí, sin subir nada.');
       await loadLandmarker();
       analysis = await analyzeVideo(file, (x) => p(x * 0.45));
+      // guardo lo encontrado: si vuelves a corregir este video (otra fuerza, HD o iris), me salto este paso
+      idb.put('blobs', analysis, 'an-' + take.id).catch(() => {});
     }
     const useHd = gmode === 'hd';
     const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0, hd: useHd });
@@ -1157,9 +1207,12 @@ async function viewRepair() {
 (async () => {
   await loadSettings();
   if (!(await idb.get('kv', 'welcomed').catch(() => true)) && !location.hash.replace(/^#\/?/, '')) location.hash = '#/bienvenida';
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && typeof e.data.go === 'string' && /^#\/[\w/-]*$/.test(e.data.go)) location.hash = e.data.go; });
+  }
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { decodeTo16k, syllableNuclei, vocalOnset, speechSegments, karaokeTimes, lineTempos, rebuildGuideMap, cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { beginJob, notifyDone, detectFrames, decodeTo16k, syllableNuclei, vocalOnset, speechSegments, karaokeTimes, lineTempos, rebuildGuideMap, cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();

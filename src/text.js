@@ -1,15 +1,15 @@
 // Texto: normalización, números en palabras, sílabas y claves fonéticas.
 // Todo es puro (sin DOM) para poder probarlo en Node.
 
-const ACC = { 'á': 'a', 'é': 'e', 'í': 'i', 'ó': 'o', 'ú': 'u', 'ü': 'u', 'à': 'a', 'è': 'e', 'ì': 'i', 'ò': 'o', 'ù': 'u', 'â': 'a', 'ê': 'e', 'î': 'i', 'ô': 'o', 'û': 'u', 'ç': 'c' };
+const ACC = { 'ë': 'e', 'ï': 'i', 'ÿ': 'y', 'œ': 'oe', 'æ': 'ae', 'á': 'a', 'é': 'e', 'í': 'i', 'ó': 'o', 'ú': 'u', 'ü': 'u', 'à': 'a', 'è': 'e', 'ì': 'i', 'ò': 'o', 'ù': 'u', 'â': 'a', 'ê': 'e', 'î': 'i', 'ô': 'o', 'û': 'u', 'ç': 'c' };
 
 export function stripAccents(s) {
-  return s.replace(/[áéíóúüàèìòùâêîôûç]/g, (c) => ACC[c] || c);
+  return s.replace(/[áéíóúüàèìòùâêîôûçëïÿœæ]/g, (c) => ACC[c] || c);
 }
 
 // Minúsculas, sin signos; conserva tildes (útil para el vocabulario de Vosk).
 export function cleanWord(w) {
-  return w.toLowerCase().replace(/[^0-9a-záéíóúüñàèìòùâêîôûç'’-]/g, '').replace(/[’]/g, "'").replace(/^[-']+|[-']+$/g, '');
+  return w.toLowerCase().replace(/[^0-9a-záéíóúüñàèìòùâêîôûçëïÿœæ'’-]/g, '').replace(/[’]/g, "'").replace(/^[-']+|[-']+$/g, '');
 }
 
 // Clave para comparar: sin tildes ni signos.
@@ -70,7 +70,7 @@ export function spokenForms(token, lang) {
   const m = raw.match(/^[^0-9]*(\d+)[^0-9]*$/);
   if (m) {
     const n = parseInt(m[1], 10);
-    const ws = lang === 'en' ? numToWordsEn(n) : numToWordsEs(n);
+    const ws = lang === 'en' ? numToWordsEn(n) : lang === 'fr' ? numToWordsFr(n) : numToWordsEs(n);
     if (ws) return ws;
   }
   const c = cleanWord(token);
@@ -146,4 +146,82 @@ export function similarity(ka, kb) {
   if (ka === kb) return 1;
   const d = levenshtein(ka, kb);
   return Math.max(0, 1 - d / Math.max(ka.length, kb.length));
+}
+
+// ---------- francés ----------
+const FR_U = ['zéro', 'un', 'deux', 'trois', 'quatre', 'cinq', 'six', 'sept', 'huit', 'neuf', 'dix', 'onze', 'douze', 'treize', 'quatorze', 'quinze', 'seize', 'dix-sept', 'dix-huit', 'dix-neuf'];
+const FR_D = ['', '', 'vingt', 'trente', 'quarante', 'cinquante', 'soixante', 'soixante', 'quatre-vingt', 'quatre-vingt'];
+function fr99(n) {
+  if (n < 20) return FR_U[n];
+  const d = Math.floor(n / 10), u = n % 10;
+  if (d === 7 || d === 9) return FR_D[d] + (u === 1 && d === 7 ? '-et-' : '-') + FR_U[10 + u];
+  if (u === 0) return FR_D[d] + (d === 8 ? 's' : '');
+  return FR_D[d] + (u === 1 && d < 8 ? '-et-' : '-') + FR_U[u];
+}
+function fr999(n) {
+  const c = Math.floor(n / 100), r = n % 100; const out = [];
+  if (c) out.push(c === 1 ? 'cent' : FR_U[c] + '-cent' + (r ? '' : 's'));
+  if (r || !c) out.push(fr99(r));
+  return out.join('-');
+}
+export function numToWordsFr(n) {
+  if (!Number.isFinite(n) || n < 0 || n > 999999) return null;
+  const th = Math.floor(n / 1000), r = n % 1000; const out = [];
+  if (th) out.push(th === 1 ? 'mille' : fr999(th) + '-mille');
+  if (r || !th) out.push(fr999(r));
+  return out.join('-').split('-').filter(Boolean);
+}
+
+// Sílabas en francés (habladas): grupos de vocales, sin la "e" muda final.
+export function syllablesFr(word) {
+  let w = word.toLowerCase().replace(/[^a-zàâäéèêëîïôöûùüÿœæç]/g, '');
+  if (!w) return 1;
+  w = w.replace(/(?<=[^aeiouyàâéèêëîïôûùü])(e|es|ent)$/, '');
+  const m = w.match(/[aeiouyàâäéèêëîïôöûùüÿœæ]+/g);
+  return Math.max(1, m ? m.length : 1);
+}
+
+// Cómo se escribiría en español lo que suena en francés (aproximado). Sirve para comparar con letras fonéticas.
+// Marcas temporales en mayúscula: Y (sonido "y"), S (sonido "sh"), E (e cerrada), N (nasal).
+export function translitFr(w) {
+  let s = ' ' + w.toLowerCase().replace(/['’]/g, '') + ' ';
+  const V = 'aeiouyàâéèêëîïôûùüœ';
+  const R = [
+    // finales mudos (sobre la escritura original); "·" deja la marca para que la vocal no se vuelva nasal
+    [/(?<=[^ ][^ ]*)(er|ez|et)(?= )/g, 'E'],
+    [new RegExp(`(?<=[${V}][^ ]*[^${V}h ])(es|ent|e)(?= )`, 'g'), '·'], [/(?<=[iuéy])e(?= )/g, ''],
+    [new RegExp(`(?<=[${V}])(s|t|d|x|z|p)(?= )`, 'g'), ''], [/(?<=[nr])(s|t|d)(?= )/g, ''],
+    [/qu/g, 'k'], [/gu(?=[eiéèê])/g, 'g'], [/c(?=[eiyéèêë])/g, 's'], [/ç/g, 's'], [/ch/g, 'S'], [/c/g, 'k'], [/g(?=[eiyéèêë])/g, 'Y'], [/j/g, 'Y'],
+    [/ph/g, 'f'], [/th/g, 't'], [/gn/g, 'ñ'], [/tion/g, 'sion'],
+    [/oeu|œu|œ/g, 'E'], [/ill(?=[aeiouéèêE· ])/g, 'iY'], [/eau/g, 'o'], [/au/g, 'o'], [/oin/g, 'uaN'], [/oi/g, 'ua'], [/où|ou/g, 'u'],
+    [/ien(?=[^aeiouyéèêE·hnm]| )/g, 'ieN'],
+    [/(ain|ein|aim|in|im|yn)(?=[^aeiouyéèêE·hnm]| )/g, 'aN'], [/(an|am|en|em)(?=[^aeiouyéèêE·hnm]| )/g, 'aN'], [/(on|om)(?=[^aeiouyéèêE·hnm]| )/g, 'oN'], [/un(?=[^aeiouyE·]| )/g, 'aN'],
+    [/(ai|ei|ê|è|ë|é)/g, 'E'], [/eu/g, 'E'], [/[âà]/g, 'a'], [/[îï]/g, 'i'], [/[ôö]/g, 'o'], [/[ûùü]/g, 'u'], [/y/g, 'i'],
+    [/h/g, ''], [/w/g, 'u'], [/z/g, 's'], [/x/g, 'ks'], [/mm/g, 'm'], [/nn/g, 'n'], [/·/g, ''],
+  ];
+  for (const [re, to] of R) s = s.replace(re, to);
+  return s.trim().replace(/Y/g, 'y').replace(/S/g, 'sh').replace(/E/g, 'e').replace(/N/g, 'n');
+}
+
+// Inglés → cómo se escribiría en español (muy aproximado, solo para comparar sonidos).
+export function translitEn(w) {
+  let s = ' ' + w.toLowerCase().replace(/['’]/g, '') + ' ';
+  const R = [
+    [/igh/g, 'ai'], [/ough/g, 'o'], [/augh/g, 'o'], [/tion|sion/g, 'Son'], [/ph/g, 'f'], [/th/g, 'd'], [/sh/g, 'S'], [/ch/g, 'ch'],
+    [/ck/g, 'k'], [/qu/g, 'kw'], [/wh/g, 'u'], [/ear/g, 'ir'], [/ee|ea|ie/g, 'i'], [/oo/g, 'u'], [/ou|ow(?= )/g, 'au'], [/ai|ay|ey(?= )/g, 'ei'], [/oa|ow/g, 'o'],
+    [/(?<=[^aeiou ])a(?=[bcdfgklmnpstvz]e )/g, 'ei'], [/(?<=[^aeiou ])i(?=[bcdfgklmnpstvz]e )/g, 'ai'], [/(?<=[^aeiou ])u(?=[bcdfgklmnpstvz]e )/g, 'iu'], [/(?<= [^aeiou ]*)y(?= )/g, 'ai'],
+    [/(?<=[a-zS][a-zS])e(?= )/g, ''], [/c(?=[eiy])/g, 's'], [/c/g, 'k'], [/g(?=[ei])/g, 'Y'], [/j/g, 'Y'], [/y(?= )/g, 'i'], [/ y/g, ' Y'], [/w/g, 'u'], [/x/g, 'ks'], [/z/g, 's'], [/ h/g, ' J'], [/h/g, ''],
+  ];
+  for (const [re, to] of R) s = s.replace(re, to);
+  return s.trim().replace(/Y/g, 'y').replace(/S/g, 'sh').replace(/J/g, 'j');
+}
+
+// Clave fonética común: todo termina en "cómo sonaría escrito en español", para poder comparar idiomas y letras fonéticas.
+// lang: 'es', 'en', 'fr', o 'en>es' (palabra inglesa comparada con una letra fonética en español).
+export function keyFor(word, lang) {
+  const c = cleanWord(word); if (!c) return '';
+  if (lang === 'fr') return phoneticEs(normWord(translitFr(c)));
+  if (lang === 'en>es') return phoneticEs(normWord(translitEn(c)));
+  if (lang === 'en') return phoneticEn(normWord(c));
+  return phoneticEs(normWord(c));
 }

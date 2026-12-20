@@ -2,7 +2,7 @@
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, BufferTarget, AudioBufferSink } from 'mediabunny';
 import { speechSegments, vocalOnset, syllableNuclei } from './audio.js';
 import { karaokeTimes } from './karaoke.js';
-import { alignOffline, buildTimeMap } from './align.js';
+import { alignOffline, alignChars, mergeAlignments, buildTimeMap } from './align.js';
 import { grammarFor } from './script.js';
 import { getModel, recognizeOffline, modelAvailable } from './voice.js';
 import { ensureAac } from './recorder.js';
@@ -74,12 +74,15 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
   let unitTimes = parsed.units.map(() => ({ matched: false }));
   let recognized = [];
   let method = 'silabas';
-  if (await modelAvailable(parsed.lang)) {
+  if (await modelAvailable(parsed.speak)) {
     try {
-      const model = await getModel(parsed.lang, (s) => onStatus(s, 0.24));
-      onStatus('Escuchando la guía y comparándola con tu letra…', 0.26);
-      recognized = await recognizeOffline(model, pcm, grammarFor(parsed), (p) => onStatus('Escuchando la guía y comparándola con tu letra…', 0.26 + p * 0.66));
-      unitTimes = alignOffline(recognized, parsed.units, parsed.lang);
+      const model = await getModel(parsed.speak, (s) => onStatus(s, 0.24));
+      const msg = parsed.phonetic ? 'Escuchando la guía y comparando sus sonidos con tu letra fonética…' : 'Escuchando la guía y comparándola con tu letra…';
+      onStatus(msg, 0.26);
+      recognized = await recognizeOffline(model, pcm, grammarFor(parsed), (p) => onStatus(msg, 0.26 + p * 0.66));
+      // por palabras y por sonidos: la segunda encuentra palabras que se cantan unidas, partidas o escritas como suenan
+      const bySound = alignChars(recognized, parsed.units, parsed.heardKey);
+      unitTimes = parsed.phonetic ? bySound : mergeAlignments(alignOffline(recognized, parsed.units, parsed.heardKey), bySound);
       method = 'voz';
     } catch (e) { console.warn('reconocimiento falló', e); }
   }
@@ -105,7 +108,7 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
     nuclei: nuclei.map((x) => [r2(x.t), r2(x.on), r2(Math.min(9, x.gap)), r2(x.end)]), karaoke: !!kar, sylMatch: kar ? +kar.matched.toFixed(2) : 0,
     segments, recognizedCount: recognized.length,
     unitTimes: unitTimes.map((u) => (u && u.matched ? { t: +u.t.toFixed(3), matched: true, sim: u.sim } : { matched: false })),
-    lyricStart: map.start[0], autoStart: map.start[0], detectedStart,
+    lyricStart: map.start[0], autoStart: map.start[0], detectedStart, speak: parsed.speak, phonetic: parsed.phonetic,
   };
 }
 

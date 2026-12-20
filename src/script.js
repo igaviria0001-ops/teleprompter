@@ -1,5 +1,5 @@
 // Guion: marcas de ritmo, palabras, unidades habladas y plan de tiempos.
-import { cleanWord, normWord, spokenForms, syllablesEs, syllablesEn, phoneticEs, phoneticEn } from './text.js';
+import { cleanWord, normWord, spokenForms, syllablesEs, syllablesEn, syllablesFr, keyFor } from './text.js';
 
 // Marcas que se pueden escribir (también se insertan con botones).
 // [pausa] [pausa 3] [lento] [rápido] [normal] [espera] y // (respiro). Línea vacía = párrafo.
@@ -30,18 +30,24 @@ export function cleanPastedText(t, { dropStageDirections = false } = {}) {
 }
 
 export function detectLang(text) {
-  const t = ' ' + text.toLowerCase().slice(0, 4000) + ' ';
-  const es = (t.match(/ (el|la|los|las|que|de|y|en|un|una|por|para|con|es|se|del|como|pero) /g) || []).length;
-  const en = (t.match(/ (the|and|of|to|in|is|that|it|for|on|with|as|this|are|be|you) /g) || []).length;
+  const t = ' ' + text.toLowerCase().replace(/[’']/g, "' ").slice(0, 4000) + ' ';
+  const es = (t.match(/ (el|la|los|las|que|de|y|en|un|una|por|para|con|es|se|del|como|pero|yo|mi) /g) || []).length;
+  const en = (t.match(/ (the|and|of|to|in|is|that|it|for|on|with|as|this|are|be|you|i|my) /g) || []).length;
+  const fr = (t.match(/ (le|les|des|est|et|une|du|pour|pas|qui|dans|avec|je|tu|nous|vous|ce|sur|mais|c'|j'|l'|d'|qu') /g) || []).length;
+  if (fr > es * 1.1 && fr > en * 1.1) return 'fr';
   return en > es * 1.2 ? 'en' : 'es';
 }
 
+export const LANGS = { es: 'Español', en: 'Inglés', fr: 'Francés' };
+
 // Convierte el texto en párrafos y palabras con sus atributos de ritmo.
-export function parseScript(text, lang = 'es') {
+// lang: idioma en que está ESCRITA la letra. speak: idioma en que se canta o se habla (si es otro, la letra es fonética:
+// escrita como suena en español).
+export function parseScript(text, lang = 'es', { speak = null } = {}) {
   const words = [];
   const paras = text.replace(/\r\n?/g, '\n').split(/\n\s*\n/);
   let speed = 1;
-  const syl = lang === 'en' ? syllablesEn : syllablesEs;
+  const syl = lang === 'en' ? syllablesEn : lang === 'fr' ? syllablesFr : syllablesEs;
   paras.forEach((p, pi) => {
     const lines = p.split('\n');
     lines.forEach((line, li) => {
@@ -85,19 +91,23 @@ export function parseScript(text, lang = 'es') {
   const leadPause = words.pendingLead || 0; delete words.pendingLead;
   // unidades habladas (lo que el reconocedor de voz debería oír), con índice de palabra
   const units = [];
-  const ph = lang === 'en' ? phoneticEn : phoneticEs;
   for (const w of words) {
     for (const s of w.spoken) {
       const n = normWord(s);
       if (!n) continue;
-      units.push({ wi: w.i, vocab: cleanWord(s), norm: n, key: ph(n) });
+      units.push({ wi: w.i, vocab: cleanWord(s), norm: n, key: keyFor(s, lang) });
     }
   }
-  return { words, units, lang, leadPause };
+  const sp = speak || lang;
+  const phonetic = sp !== lang;
+  // con qué clave se comparan las palabras que oye el reconocedor (del idioma que se canta) con las de esta letra
+  const heardKey = phonetic ? (sp === 'fr' ? 'fr' : sp === 'en' ? 'en>es' : 'es') : lang;
+  return { words, units, lang, speak: sp, phonetic, heardKey, leadPause };
 }
 
 // Vocabulario para limitar el reconocedor a las palabras del guion.
 export function grammarFor(parsed) {
+  if (parsed.phonetic) return null; // letra fonética: el reconocedor escucha libre en el idioma real
   const set = new Set(parsed.units.map((u) => u.vocab.replace(/['-]/g, '')).filter((w) => w.length > 0));
   return [...set, '[unk]'];
 }
@@ -105,7 +115,7 @@ export function grammarFor(parsed) {
 // Plan de tiempos: inicio de cada palabra a una velocidad base (palabras por minuto).
 export function buildPlan(parsed, wpm = 140) {
   const { words } = parsed;
-  const avgSyl = parsed.lang === 'en' ? 1.45 : 2.0;
+  const avgSyl = parsed.lang === 'en' ? 1.45 : parsed.lang === 'fr' ? 1.6 : 2.0;
   const base = 60 / wpm;
   const start = new Float64Array(words.length + 1);
   let t = parsed.leadPause || 0;

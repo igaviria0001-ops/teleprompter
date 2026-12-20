@@ -3,6 +3,7 @@
 const MODELS = {
   es: { url: 'models/vosk-model-small-es-0.42.tar.gz', label: 'Español', mb: 39 },
   en: { url: 'models/vosk-model-small-en-us-0.15.tar.gz', label: 'Inglés', mb: 40 },
+  fr: { url: 'models/vosk-model-small-fr-0.22.tar.gz', label: 'Francés', mb: 41 },
 };
 const cache = {};
 let voskMod = null;

@@ -1,16 +1,13 @@
 // Alineación de voz con el guion: en vivo (seguir la lectura) y fuera de línea (audio de guía).
-import { normWord, phoneticEs, phoneticEn, similarity } from './text.js';
+import { similarity, keyFor } from './text.js';
 
-export function keyOf(word, lang) {
-  const n = normWord(word);
-  return n ? (lang === 'en' ? phoneticEn(n) : phoneticEs(n)) : '';
-}
+export function keyOf(word, lang) { return keyFor(word, lang); }
 
 // ---------------- En vivo ----------------
 // Recibe el texto reconocido (parcial o final) y decide en qué unidad del guion vas.
 export class LiveMatcher {
-  constructor(units, lang) {
-    this.units = units; this.lang = lang;
+  constructor(units, lang, { loose = false } = {}) {
+    this.units = units; this.lang = lang; this.th = loose ? 0.62 : 0.72;
     this.pos = 0;            // siguiente unidad esperada
     this.lastMatchAt = 0;    // performance.now() de la última coincidencia
     this.history = [];       // [{t, unit}] para estimar velocidad
@@ -31,13 +28,13 @@ export class LiveMatcher {
       let score = 0, run = 0, k = tail.length - 1, u = j, misses = 0, letters = 0;
       while (k >= 0 && u >= Math.max(0, lo - 6) && misses <= 1) {
         const s = similarity(tail[k], U[u].key);
-        if (s >= 0.72) { score += s; run++; letters += U[u].key.length; k--; u--; }
+        if (s >= this.th) { score += s; run++; letters += U[u].key.length; k--; u--; }
         else {
           // tolera una palabra de más o de menos
           const sSkipHeard = k > 0 ? similarity(tail[k - 1], U[u].key) : 0;
           const sSkipUnit = u > 0 ? similarity(tail[k], U[u - 1].key) : 0;
           misses++;
-          if (sSkipHeard >= sSkipUnit && sSkipHeard >= 0.72) k--; else if (sSkipUnit >= 0.72) u--; else break;
+          if (sSkipHeard >= sSkipUnit && sSkipHeard >= this.th) k--; else if (sSkipUnit >= this.th) u--; else break;
         }
       }
       if (!run) continue;
@@ -215,4 +212,84 @@ export function timeAtPos(start, p) {
   if (p >= W) return start[W];
   const i = Math.floor(p);
   return start[i] + (start[i + 1] - start[i]) * (p - i);
+}
+
+// Alineación por sonidos (letra a letra de la clave fonética), para cuando las palabras no se cortan igual:
+// letras fonéticas ("bonyur" contra "bonjour"), palabras unidas o partidas al cantar, o reconocimiento con errores.
+// Devuelve por unidad {t, end, matched, sim} como alignOffline. Solo marca las unidades con buena coincidencia alrededor.
+export function alignChars(recognized, units, heardKey) {
+  const res = units.map(() => ({ t: null, end: null, matched: false }));
+  // cadena de la letra
+  const S = [], Su = [];
+  units.forEach((u, k) => { for (const ch of u.key) { S.push(ch); Su.push(k); } });
+  // cadena de lo oído, con el tiempo de cada letra (repartido dentro de su palabra)
+  const R = [], Rt = [];
+  for (const r of recognized) {
+    const key = keyFor(r.word, heardKey); if (!key) continue;
+    const d = Math.max(0.02, (r.end - r.start) / key.length);
+    for (let i = 0; i < key.length; i++) { R.push(key[i]); Rt.push(r.start + i * d); }
+  }
+  const n = S.length, m = R.length;
+  if (!n || !m) return res;
+  const VOW = new Set(['a', 'e', 'i', 'o', 'u']);
+  const sub = (a, b) => (a === b ? 1 : VOW.has(a) && VOW.has(b) ? -0.3 : -0.8);
+  // Needleman–Wunsch con banda alrededor de la diagonal; los extremos de lo oído son gratis (ruido, improvisación)
+  const band = Math.max(300, Math.abs(n - m) + 300);
+  const W = 2 * band + 1; const center = (i) => Math.round((i * m) / n);
+  const dir = new Uint8Array((n + 1) * W);
+  let prev = new Float32Array(W).fill(-1e9), cur = new Float32Array(W);
+  const GS = -0.6, GR = -0.5;
+  // fila 0: saltar lo oído al comienzo no cuesta
+  { const c = center(0); for (let j = Math.max(0, c - band); j <= Math.min(m, c + band); j++) { prev[j - c + band] = 0; dir[j - c + band] = 3; } }
+  for (let i = 1; i <= n; i++) {
+    cur.fill(-1e9); const c = center(i), cp = center(i - 1);
+    for (let j = Math.max(0, c - band); j <= Math.min(m, c + band); j++) {
+      const o = j - c + band; let best = -1e9, d = 0;
+      if (j > 0) { const po = j - 1 - cp + band; if (po >= 0 && po < W) { const v = prev[po] + sub(S[i - 1], R[j - 1]); if (v > best) { best = v; d = 1; } } }
+      { const po = j - cp + band; if (po >= 0 && po < W) { const v = prev[po] + GS; if (v > best) { best = v; d = 2; } } }
+      if (j > 0 && o > 0) { const v = cur[o - 1] + (i === n ? 0 : GR); if (v > best) { best = v; d = 3; } }
+      cur[o] = best; dir[i * W + o] = d;
+    }
+    [prev, cur] = [cur, prev];
+  }
+  // final: el mejor punto de la última fila (lo que sobra de lo oído al final es gratis)
+  let i = n, j = Math.min(m, center(n) + band), bv = -1e9;
+  { const c = center(n); for (let jj = Math.max(0, c - band); jj <= Math.min(m, c + band); jj++) { const v = prev[jj - c + band]; if (v > bv) { bv = v; j = jj; } } }
+  const pair = new Int32Array(n).fill(-1);
+  while (i > 0) {
+    const o = j - center(i) + band; if (o < 0 || o >= W) break;
+    const d = dir[i * W + o];
+    if (d === 1) { if (S[i - 1] === R[j - 1]) pair[i - 1] = j - 1; i--; j--; } else if (d === 2) i--; else if (d === 3) j--; else break;
+  }
+  // por unidad: proporción de letras que coinciden, y el tiempo de su primera letra coincidente
+  const first = new Int32Array(units.length).fill(-1), cnt = new Int32Array(units.length), len = new Int32Array(units.length);
+  for (let k = 0; k < n; k++) { const u = Su[k]; len[u]++; if (pair[k] >= 0) { cnt[u]++; if (first[u] < 0) first[u] = k; } }
+  let off = 0;
+  units.forEach((u, k) => {
+    const ratio = len[k] ? cnt[k] / len[k] : 0;
+    if (first[k] >= 0 && ratio >= 0.6 && len[k] >= 2) {
+      const kk = first[k]; const lead = kk - off; // letras de la unidad antes de la primera que coincide
+      const t = Rt[pair[kk]] - lead * 0.06;
+      // y que los vecinos también coincidan (si no, puede ser casualidad)
+      const nb = (k > 0 && len[k - 1] ? cnt[k - 1] / len[k - 1] : 1) + (k + 1 < units.length && len[k + 1] ? cnt[k + 1] / len[k + 1] : 1);
+      if (nb >= 0.8 || ratio >= 0.85) res[k] = { t, end: null, matched: true, sim: ratio };
+    }
+    off += len[k];
+  });
+  let lastT = -1;
+  for (const r of res) { if (r.matched) { if (r.t < lastT) { r.matched = false; r.t = null; } else lastT = r.t; } }
+  return res;
+}
+
+// Une dos alineaciones: la de palabras manda; la de sonidos rellena huecos si cae en orden.
+export function mergeAlignments(a, b) {
+  const out = a.map((x) => ({ ...x }));
+  for (let k = 0; k < out.length; k++) {
+    if (out[k].matched || !b[k] || !b[k].matched) continue;
+    let lo = -Infinity, hi = Infinity;
+    for (let p = k - 1; p >= 0; p--) if (out[p].matched) { lo = out[p].t; break; }
+    for (let q = k + 1; q < out.length; q++) if (out[q].matched) { hi = out[q].t; break; }
+    if (b[k].t > lo && b[k].t < hi) out[k] = { ...b[k], sim: Math.min(0.8, b[k].sim) };
+  }
+  return out;
 }

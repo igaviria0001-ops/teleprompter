@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir -p models tmp
           cd tmp
-          for m in vosk-model-small-es-0.42 vosk-model-small-en-us-0.15; do
+          for m in vosk-model-small-es-0.42 vosk-model-small-en-us-0.15 vosk-model-small-fr-0.22; do
             curl -fsSL -o $m.zip https://alphacephei.com/vosk/models/$m.zip
             unzip -q $m.zip
             tar -czf ../models/$m.tar.gz $m
