@@ -28,7 +28,14 @@ const ICON = {
   restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5"/></svg>',
   minus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 12h12"/></svg>',
   plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></svg>',
-  logo: '<svg viewBox="0 0 32 32"><rect x="2" y="4" width="28" height="20" rx="5" fill="#5b8cff"/><rect x="7" y="9" width="18" height="2.6" rx="1.3" fill="#fff"/><rect x="7" y="14" width="13" height="2.6" rx="1.3" fill="#fff" opacity=".7"/><circle cx="16" cy="28" r="2.4" fill="#ff3b4e"/></svg>',
+  logo: '<svg class="mark" viewBox="0 0 40 40"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffcf6e"/><stop offset=".5" stop-color="#ffb547"/><stop offset="1" stop-color="#ff8a3d"/></linearGradient></defs><rect x="2" y="2" width="36" height="36" rx="11" fill="#1b181d" stroke="rgba(255,240,225,.14)"/><rect x="9" y="12" width="22" height="3.2" rx="1.6" fill="url(#lg)"/><rect x="9" y="18.4" width="15" height="3.2" rx="1.6" fill="#f4efe7" opacity=".55"/><rect x="9" y="24.8" width="18" height="3.2" rx="1.6" fill="#f4efe7" opacity=".3"/><circle cx="31.5" cy="8.5" r="3" fill="#ff3b47"/></svg>',
+  install: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>',
+  wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M21 12h0"/></svg>',
+  pulse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+  box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l8-4 8 4v10l-8 4-8-4z"/><path d="M4 7l8 4 8-4M12 11v10"/></svg>',
+  wrench: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
+  pen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
 };
 
 // ---------------- ajustes ----------------
@@ -75,31 +82,73 @@ const go = (h) => { if (location.hash === h) route(); else location.hash = h; };
 async function viewHome() {
   const scripts = await allScripts();
   const takes = (await idb.all('takes')).sort((a, b) => b.created - a.created);
+  const excerpt = (t) => esc(t.replace(/\[[^\]]*\]|\/\//g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120));
   app.innerHTML = `
   <div class="page">
-    <div class="top"><div class="brand">${ICON.logo}<h1>Teleprompter</h1></div></div>
-    <p class="lead">Pega tu discurso, léelo mirando a la cámara y descarga el video listo. El texto sigue tu voz y te espera en las pausas.</p>
-    <div class="list" id="scripts">
-      ${scripts.length ? scripts.map((s) => `
-        <button class="item" data-id="${s.id}">
-          <div class="grow"><div class="t">${esc(s.title || 'Sin título')}</div>
-          <div class="s">${wordCount(s.text)} palabras · ${fmtTime(buildPlan(parseScript(s.text, s.lang), settings.wpm).total)} aprox.${s.guide ? ' · con audio de guía' : ''}${s.learned ? ' · ritmo aprendido' : ''}</div></div>
-          <span class="muted">›</span>
-        </button>`).join('') : '<div class="empty">Todavía no tienes guiones.<br>Crea uno y pega tu texto.</div>'}
+    <div class="top">
+      <div class="brand">${ICON.logo}<span class="word">Teleprompter</span></div>
+      <button class="install hide" id="installBtn">${ICON.install}Instalar</button>
     </div>
-    <div class="card" style="margin-top:16px">
-      <h2>Herramientas</h2>
-      <div class="row">
-        <button class="btn" id="takesBtn">Mis videos${takes.length ? ` (${takes.length})` : ''}</button>
-        <button class="btn" id="repairBtn">Reparar un video (el de 0:04)</button>
+    <section class="hero">
+      <span class="tally">Al aire</span>
+      <h2 style="margin-top:16px">Tu discurso,<br><em>a tu ritmo.</em></h2>
+      <p>Pega lo que vas a decir y léelo mirando a la cámara. El texto sigue tu voz, te espera en las pausas y te entrega el video listo para compartir.</p>
+      <div class="cta">
+        <button class="btn primary big" id="newBtn">${ICON.pen} Nuevo guion</button>
+        <button class="btn big" id="repairBtn">${ICON.wrench} Reparar un video</button>
       </div>
+    </section>
+    <div class="sec-t"><h3>Tus guiones</h3>${scripts.length ? `<span>${scripts.length}</span>` : ''}</div>
+    <div class="list" id="scripts">
+      ${scripts.length ? scripts.map((s) => {
+        const p = parseScript(s.text, s.lang);
+        return `<button class="script-card" data-id="${s.id}">
+          <div class="grow">
+            <div class="t">${esc(s.title || 'Sin título')}</div>
+            ${s.text ? `<div class="ex">${excerpt(s.text)}</div>` : ''}
+            <div class="meta"><span class="pill">≈ ${fmtTime(buildPlan(p, settings.wpm).total)}</span><span class="pill">${p.words.length} palabras</span>${s.learned ? '<span class="pill teal">ritmo aprendido</span>' : ''}${s.guide ? '<span class="pill amber">audio de guía</span>' : ''}</div>
+          </div>
+          <span class="chev">›</span>
+        </button>`; }).join('') : '<div class="empty"><b>Aún no hay guiones</b>Crea el primero y pega tu texto: en un minuto estás grabando.</div>'}
     </div>
-  </div>
-  <div class="bar-bottom"><button class="btn primary" id="newBtn">Nuevo guion</button></div>`;
-  $$('#scripts .item').forEach((b) => b.onclick = () => go('#/guion/' + b.dataset.id));
+    ${takes.length ? `<div class="sec-t"><h3>Tus videos</h3><span>${takes.length}</span><span class="grow"></span><button class="btn small ghost" id="takesBtn">Ver todos</button></div>
+    <div class="takes-row">${takes.slice(0, 8).map((t) => `<button class="take-card" data-take="${t.id}"><div class="d">${fmtTime(t.duration)}</div><div class="n">${esc(t.name.replace(/\.mp4$/, ''))}</div><div class="meta" style="margin-top:10px"><span class="pill">${fmtSize(t.size)}</span>${t.corrected ? '<span class="pill teal">mirada</span>' : ''}</div></button>`).join('')}</div>` : ''}
+  </div>`;
+  $$('#scripts [data-id]').forEach((b) => b.onclick = () => go('#/guion/' + b.dataset.id));
+  $$('[data-take]').forEach((b) => b.onclick = () => go('#/toma/' + b.dataset.take));
   $('#newBtn').onclick = async () => { const s = await saveScript({ id: uid(), title: '', text: '', lang: 'es', created: Date.now() }); go('#/guion/' + s.id); };
   $('#repairBtn').onclick = () => go('#/reparar');
-  $('#takesBtn').onclick = () => go('#/tomas');
+  const tb = $('#takesBtn'); if (tb) tb.onclick = () => go('#/tomas');
+  setupInstallButton($('#installBtn'));
+}
+
+// ---------------- instalar ----------------
+let deferredInstall = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; const b = document.getElementById('installBtn'); if (b) b.classList.remove('hide'); });
+window.addEventListener('appinstalled', () => { deferredInstall = null; toast('¡Listo! Ya está en tu pantalla de inicio'); const b = document.getElementById('installBtn'); if (b) b.classList.add('hide'); });
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || navigator.standalone === true;
+function setupInstallButton(btn) {
+  if (!btn || isStandalone()) return;
+  btn.classList.remove('hide');
+  btn.onclick = async () => {
+    if (deferredInstall) { deferredInstall.prompt(); const r = await deferredInstall.userChoice.catch(() => null); deferredInstall = null; if (r && r.outcome === 'accepted') btn.classList.add('hide'); return; }
+    installHelp();
+  };
+}
+function installHelp() {
+  const ua = navigator.userAgent;
+  const ios = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const android = /Android/i.test(ua);
+  const inApp = /; wv\)|FBAN|FBAV|Instagram|WhatsApp|Line\//i.test(ua);
+  let steps;
+  if (inApp) steps = '<ol><li>Toca <b>⋮</b> o el menú de esta ventana.</li><li>Elige <b>Abrir en Chrome</b> (o en el navegador).</li><li>Allí toca otra vez <b>Instalar</b>.</li></ol><p class="small">Desde una app de mensajes solo se crea un acceso directo con el logo del navegador.</p>';
+  else if (ios) steps = '<ol><li>Abre esta página en <b>Safari</b>.</li><li>Toca <b>Compartir</b> (el cuadro con la flecha).</li><li>Elige <b>Agregar a pantalla de inicio</b>.</li></ol>';
+  else if (android) steps = '<ol><li>Toca <b>⋮</b> arriba a la derecha en Chrome.</li><li>Elige <b>Instalar app</b>. Si solo ves "Agregar a pantalla principal", elige esa y luego <b>Instalar</b>, no "Crear acceso directo".</li></ol><p class="small">Si ya la instalaste, búscala en tus apps como Teleprompter.</p>';
+  else steps = '<ol><li>En Chrome o Edge, toca el ícono de <b>instalar</b> al final de la barra de direcciones.</li><li>O abre el menú <b>⋮</b> y elige <b>Instalar Teleprompter</b>.</li></ol>';
+  const el = document.createElement('div'); el.className = 'overlay';
+  el.innerHTML = `<div class="box"><h3>Instalar la app</h3><p>Queda en tu pantalla de inicio, se abre a pantalla completa y funciona sin internet.</p>${steps}<button class="btn primary" style="width:100%;margin-top:8px">Entendido</button></div>`;
+  el.querySelector('button').onclick = () => el.remove(); el.onclick = (e) => { if (e.target === el) el.remove(); };
+  document.body.appendChild(el);
 }
 
 // ---------------- editor ----------------
@@ -109,19 +158,19 @@ async function viewEditor(id) {
   const guideBlob = s.guide ? await idb.get('blobs', 'guide-' + s.id).catch(() => null) : null;
   app.innerHTML = `
   <div class="page">
-    <div class="top"><button class="back" id="back" aria-label="Volver">${ICON.back}</button><h1>Guion</h1>
+    <div class="top"><button class="back" id="back" aria-label="Volver">${ICON.back}</button><span class="grow"></span>
       <button class="btn small ghost bad" id="del">Borrar</button></div>
-    <input type="text" id="title" placeholder="Título (por ejemplo: Exposición de inglés)" value="${esc(s.title)}">
+    <input type="text" class="title-in" id="title" placeholder="Ponle un título…" value="${esc(s.title)}">
     <div class="toolbar">
       <button class="btn" id="paste">Pegar</button>
       <label class="btn">Importar texto<input type="file" id="importTxt" accept=".txt,.md,text/plain" hidden></label>
       <button class="btn" id="clean">Limpiar texto</button>
       <span class="grow"></span>
-      <select id="lang" style="width:auto"><option value="es">Español</option><option value="en">Inglés</option></select>
+      <select id="lang" style="width:auto;min-height:38px;padding:6px 10px"><option value="es">Español</option><option value="en">Inglés</option></select>
     </div>
-    <textarea class="script" id="text" placeholder="Pega aquí lo que vas a decir.&#10;&#10;Deja una línea vacía entre párrafos. Las marcas de abajo son opcionales: el texto sigue tu voz solo.">${esc(s.text)}</textarea>
-    <div class="toolbar" id="marks">
-      ${MARK_HELP.map((m) => `<button class="btn" data-m="${esc(m.mark)}" title="${esc(m.label)}">${esc(m.mark)}</button>`).join('')}
+    <div class="paper"><textarea class="script" id="text" placeholder="Pega aquí lo que vas a decir.&#10;&#10;Deja una línea vacía entre párrafos. Las marcas de abajo son opcionales: el texto sigue tu voz solo.">${esc(s.text)}</textarea></div>
+    <div class="marks" id="marks">
+      ${MARK_HELP.map((m) => `<button class="mk-chip" data-m="${esc(m.mark)}" title="${esc(m.label)}">${esc(m.mark)}</button>`).join('')}
     </div>
     <div class="stat" id="stats"></div>
     <details class="more"><summary>¿Qué hace cada marca?</summary>
@@ -131,19 +180,19 @@ async function viewEditor(id) {
     </details>
 
     <div class="card" style="margin-top:14px">
-      <h2>Audio de guía <span class="tag">opcional</span></h2>
+      <h2><span class="ic">${ICON.wave}</span>Audio de guía <span class="tag">opcional</span></h2>
       <p class="small muted" style="margin-top:0">Carga un audio o video (MP3, MP4, M4A, WAV…). Lo escuchas de fondo sin que quede en tu video, y la app saca de él los tiempos de tu letra.</p>
       <div id="guideBox"></div>
     </div>
 
     <div class="card">
-      <h2>Ritmo</h2>
+      <h2><span class="ic">${ICON.pulse}</span>Tu ritmo</h2>
       <div id="rhythmBox" class="small"></div>
     </div>
   </div>
   <div class="bar-bottom">
     <button class="btn" id="practice">Ensayar</button>
-    <button class="btn rec" id="record">${ICON.rec.replace('<svg', '<svg width="18" height="18"')} Grabar</button>
+    <button class="btn rec" id="record"><span class="dot"></span> Grabar</button>
   </div>`;
   const ta = $('#text'), title = $('#title'), langSel = $('#lang');
   langSel.value = s.lang || 'es';
@@ -153,7 +202,7 @@ async function viewEditor(id) {
   const renderStats = () => {
     const p = parseScript(ta.value, langSel.value);
     const plan = buildPlan(p, settings.wpm);
-    $('#stats').innerHTML = `<span><b>${p.words.length}</b> palabras</span><span>Unos <b>${fmtTime(plan.total)}</b> a ${settings.wpm} palabras por minuto</span>`;
+    $('#stats').innerHTML = `<span class="pill"><b>${p.words.length}</b>&nbsp;palabras</span><span class="pill">≈&nbsp;<b>${fmtTime(plan.total)}</b>&nbsp;a ${settings.wpm} por minuto</span>`;
   };
   ta.addEventListener('input', () => {
     if (!langTouched && ta.value.length > 80) { const l = detectLang(ta.value); if (l !== langSel.value) langSel.value = l; }
@@ -436,7 +485,7 @@ async function viewPrompter(id, recordMode) {
         ${MODES.map((m) => {
           const disabled = (m.id === 'guia' && !(guideBlob && guideMap)) || (m.id === 'mapa' && !refMap);
           const why = m.id === 'guia' && !(guideBlob && guideMap) ? 'Carga un audio de guía y saca los tiempos de la letra' : m.id === 'mapa' && !refMap ? 'Ensaya una vez en modo voz o saca los tiempos de una guía' : m.help;
-          return `<button class="item" data-mode="${m.id}" ${disabled ? 'disabled style="opacity:.45"' : ''}><div class="grow"><div class="t">${m.label}${P.mode === m.id ? ' ✓' : ''}</div><div class="s">${esc(why)}</div></div></button>`;
+          return `<button class="item${P.mode === m.id ? ' on' : ''}" data-mode="${m.id}" ${disabled ? 'disabled style="opacity:.45"' : ''}><div class="grow"><div class="t">${m.label}${P.mode === m.id ? ' ✓' : ''}</div><div class="s">${esc(why)}</div></div></button>`;
         }).join('')}</div>`;
       $$('[data-mode]', sheet).forEach((b) => b.onclick = async () => {
         if (b.disabled) return;
@@ -635,7 +684,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function overlay(title, text) {
   const el = document.createElement('div'); el.className = 'overlay';
-  el.innerHTML = `<div class="box"><h3 style="margin-top:0">${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
+  el.innerHTML = `<div class="box"><div class="spinner"></div><h3>${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
   document.body.appendChild(el);
   return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, close: () => el.remove() };
 }
@@ -658,16 +707,16 @@ async function viewReview(id) {
   app.innerHTML = `
   <div class="page">
     <div class="top"><button class="back" id="back">${ICON.back}</button><h1>Tu video</h1></div>
-    <video class="review" src="${url}" controls playsinline preload="metadata"></video>
+    <div class="monitor"><video class="review" src="${url}" controls playsinline preload="metadata"></video></div>
     <div class="${okDur ? 'check' : 'check warn'}" style="margin:10px 0">${okDur
       ? `✓ Revisado: dura ${fmtTime(info.duration)}, tiene imagen y sonido, y está en MP4 normal (H.264 + AAC) que WhatsApp y la galería leen bien.`
       : 'No pude confirmar la duración. Si al compartirlo se ve mal, usa "Reparar".'}</div>
     <dl class="kv"><dt>Archivo</dt><dd>${esc(file.name || take.name)}</dd><dt>Peso</dt><dd>${fmtSize(file.size)}</dd>
       ${info && info.video ? `<dt>Imagen</dt><dd>${info.video.width}×${info.video.height}</dd>` : ''}
       ${take.trimmed ? '<dt>Recorte</dt><dd>Quité el silencio del inicio y el final</dd>' : ''}</dl>
-    <div class="row" style="margin:14px 0"><button class="btn primary grow" id="share">Guardar o compartir</button></div>
+    <div class="row" style="margin:16px 0"><button class="btn primary big grow" id="share">${ICON.install} Guardar o compartir</button></div>
     <div class="card">
-      <h2>Más opciones</h2>
+      <h2><span class="ic">${ICON.box}</span>Más opciones</h2>
       <p class="small muted" style="margin-top:0">Para sitios que no aceptan archivos tan grandes.</p>
       <label class="f">Comprimir a un peso máximo</label>
       <div class="row"><div class="chips" id="mbChips">${[10, 16, 25, 50, 100].map((m) => `<button class="chip" data-mb="${m}">${m} MB</button>`).join('')}</div>
@@ -681,7 +730,7 @@ async function viewReview(id) {
       <div id="outBox" style="margin-top:12px"></div>
     </div>
     <div class="card" id="gazeCard">
-      <h2>Corregir la mirada <span class="tag">beta</span></h2>
+      <h2><span class="ic">${ICON.eye}</span>Corregir la mirada <span class="tag">beta</span></h2>
       <p class="small muted" style="margin-top:0">Deja tus ojos mirando a la cámara aunque estuvieras leyendo. Respeta parpadeos y miradas a propósito, y se apaga sola si giras mucho la cabeza.${take.calib ? ' <span class="ok">Este video tiene calibración.</span>' : ' Este video no tiene calibración: ajusta la altura si hace falta.'}</p>
       <div class="range"><label class="small muted">Fuerza: <b id="gsv">100%</b></label><span></span><input type="range" id="gs" min="0" max="100" value="100"></div>
       <div class="range"><label class="small muted">Naturalidad (movimiento que se conserva): <b id="gnv">12%</b></label><span></span><input type="range" id="gn" min="0" max="35" value="12"></div>
@@ -753,7 +802,7 @@ async function viewReview(id) {
 async function viewTakes() {
   const takes = (await idb.all('takes')).sort((a, b) => b.created - a.created);
   app.innerHTML = `<div class="page"><div class="top"><button class="back" id="back">${ICON.back}</button><h1>Mis videos</h1></div>
-    <div class="list">${takes.length ? takes.map((t) => `<button class="item" data-id="${t.id}"><div class="grow"><div class="t">${esc(t.name)}</div><div class="s">${fmtTime(t.duration)} · ${fmtSize(t.size)} · ${new Date(t.created).toLocaleString()}</div></div><span class="muted">›</span></button>`).join('') : '<div class="empty">Aún no has grabado videos.</div>'}</div>
+    <div class="list">${takes.length ? takes.map((t) => `<button class="script-card" data-id="${t.id}"><div class="grow"><div class="t">${esc(t.name)}</div><div class="s">${fmtTime(t.duration)} · ${fmtSize(t.size)} · ${new Date(t.created).toLocaleString()}</div></div><span class="muted">›</span></button>`).join('') : '<div class="empty">Aún no has grabado videos.</div>'}</div>
     <p class="small muted">Los videos quedan guardados dentro de la app en este equipo hasta que los borres. Guárdalos en la galería o en Drive para tenerlos seguros.</p></div>`;
   $('#back').onclick = () => go('#/');
   $$('[data-id]').forEach((b) => b.onclick = () => go('#/toma/' + b.dataset.id));
@@ -762,7 +811,7 @@ async function viewTakes() {
 async function viewRepair() {
   app.innerHTML = `<div class="page"><div class="top"><button class="back" id="back">${ICON.back}</button><h1>Reparar un video</h1></div>
     <p class="lead">Para los videos que muestran una duración falsa (como 0:04) o no dejan adelantar. Lo reordeno sin bajarle calidad y te lo devuelvo listo.</p>
-    <label class="btn primary">Elegir video<input type="file" id="f" accept="video/*,.mp4,.webm,.mov" hidden></label>
+    <label class="btn primary big">${ICON.wrench} Elegir video<input type="file" id="f" accept="video/*,.mp4,.webm,.mov" hidden></label>
     <div id="res" style="margin-top:14px"></div></div>`;
   $('#back').onclick = () => go('#/');
   $('#f').onchange = async (e) => {
