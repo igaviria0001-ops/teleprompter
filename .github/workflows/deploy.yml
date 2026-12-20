@@ -1,0 +1,49 @@
+name: Publicar en GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --omit=dev
+      - name: Descargar modelos (voz en español e inglés, detector de rostro)
+        run: |
+          mkdir -p models tmp
+          cd tmp
+          for m in vosk-model-small-es-0.42 vosk-model-small-en-us-0.15; do
+            curl -fsSL -o $m.zip https://alphacephei.com/vosk/models/$m.zip
+            unzip -q $m.zip
+            tar -czf ../models/$m.tar.gz $m
+          done
+          curl -fsSL -o ../models/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+          cd .. && rm -rf tmp && ls -la models
+      - run: node build.mjs --prod
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

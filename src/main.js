@@ -1,0 +1,788 @@
+// Teleprompter de discursos: interfaz y flujo completo.
+import { parseScript, buildPlan, cleanPastedText, detectLang, fmtTime, wordCount, MARK_HELP, grammarFor } from './script.js';
+import { mapFromRun } from './align.js';
+import { Prompter } from './prompter.js';
+import { MicGraph } from './audio.js';
+import { Recorder, capabilities, QUALITY } from './recorder.js';
+import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe } from './exporter.js';
+import { idb, uid, getFile, removeFile, persist, storageEstimate } from './storage.js';
+import { GuidePlayer, analyzeGuide, audioOnlyBlob } from './guide.js';
+import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
+import { LiveMatcher } from './align.js';
+import { loadLandmarker, LiveCalibrator, analyzeVideo, planCorrection, renderCorrected, GazeRenderer } from './gaze.js';
+
+const app = document.getElementById('app');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = (sel, el = app) => el.querySelector(sel);
+const $$ = (sel, el = app) => [...el.querySelectorAll(sel)];
+let toastT = 0;
+export function toast(msg, ms = 2600) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), ms); }
+
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  rec: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  restart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5"/></svg>',
+  minus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 12h12"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></svg>',
+  logo: '<svg viewBox="0 0 32 32"><rect x="2" y="4" width="28" height="20" rx="5" fill="#5b8cff"/><rect x="7" y="9" width="18" height="2.6" rx="1.3" fill="#fff"/><rect x="7" y="14" width="13" height="2.6" rx="1.3" fill="#fff" opacity=".7"/><circle cx="16" cy="28" r="2.4" fill="#ff3b4e"/></svg>',
+};
+
+// ---------------- ajustes ----------------
+const DEFAULTS = {
+  fontSize: 44, colWidth: 74, lineHeight: 1.35, cuePos: 20, mirrorX: false, mirrorY: false, align: 'left',
+  wpm: 140, pauseOnSilence: true, mode: 'voz', showCamera: true, quality: 'equilibrada', countdown: 3, facing: 'user',
+  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true,
+};
+let settings = { ...DEFAULTS };
+async function loadSettings() {
+  const s = await idb.get('kv', 'settings').catch(() => null);
+  settings = { ...DEFAULTS, ...(s || {}) };
+  if (!s) { // primer uso: tamaño cómodo según la pantalla
+    const w = Math.min(window.innerWidth, window.innerHeight);
+    settings.fontSize = w < 420 ? 36 : w < 800 ? 44 : 54;
+    settings.colWidth = window.innerWidth > window.innerHeight ? 46 : 86;
+  }
+}
+const saveSettings = () => idb.put('kv', settings, 'settings').catch(() => {});
+
+// ---------------- guiones ----------------
+async function allScripts() { return (await idb.all('scripts')).sort((a, b) => b.updated - a.updated); }
+async function getScript(id) { return idb.get('scripts', id); }
+async function saveScript(s) { s.updated = Date.now(); await idb.put('scripts', s); return s; }
+
+// ---------------- router ----------------
+let cleanup = null;
+async function route() {
+  if (cleanup) { try { await cleanup(); } catch (e) { console.warn(e); } cleanup = null; }
+  const h = location.hash.replace(/^#\/?/, '');
+  const [view, id, extra] = h.split('/');
+  window.scrollTo(0, 0);
+  if (view === 'guion' && id) return viewEditor(id);
+  if (view === 'prompter' && id) return viewPrompter(id, extra === 'grabar');
+  if (view === 'toma' && id) return viewReview(id);
+  if (view === 'reparar') return viewRepair();
+  if (view === 'tomas') return viewTakes();
+  return viewHome();
+}
+window.addEventListener('hashchange', route);
+const go = (h) => { if (location.hash === h) route(); else location.hash = h; };
+
+// ---------------- inicio ----------------
+async function viewHome() {
+  const scripts = await allScripts();
+  const takes = (await idb.all('takes')).sort((a, b) => b.created - a.created);
+  app.innerHTML = `
+  <div class="page">
+    <div class="top"><div class="brand">${ICON.logo}<h1>Teleprompter</h1></div></div>
+    <p class="lead">Pega tu discurso, léelo mirando a la cámara y descarga el video listo. El texto sigue tu voz y te espera en las pausas.</p>
+    <div class="list" id="scripts">
+      ${scripts.length ? scripts.map((s) => `
+        <button class="item" data-id="${s.id}">
+          <div class="grow"><div class="t">${esc(s.title || 'Sin título')}</div>
+          <div class="s">${wordCount(s.text)} palabras · ${fmtTime(buildPlan(parseScript(s.text, s.lang), settings.wpm).total)} aprox.${s.guide ? ' · con audio de guía' : ''}${s.learned ? ' · ritmo aprendido' : ''}</div></div>
+          <span class="muted">›</span>
+        </button>`).join('') : '<div class="empty">Todavía no tienes guiones.<br>Crea uno y pega tu texto.</div>'}
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Herramientas</h2>
+      <div class="row">
+        <button class="btn" id="takesBtn">Mis videos${takes.length ? ` (${takes.length})` : ''}</button>
+        <button class="btn" id="repairBtn">Reparar un video (el de 0:04)</button>
+      </div>
+    </div>
+  </div>
+  <div class="bar-bottom"><button class="btn primary" id="newBtn">Nuevo guion</button></div>`;
+  $$('#scripts .item').forEach((b) => b.onclick = () => go('#/guion/' + b.dataset.id));
+  $('#newBtn').onclick = async () => { const s = await saveScript({ id: uid(), title: '', text: '', lang: 'es', created: Date.now() }); go('#/guion/' + s.id); };
+  $('#repairBtn').onclick = () => go('#/reparar');
+  $('#takesBtn').onclick = () => go('#/tomas');
+}
+
+// ---------------- editor ----------------
+async function viewEditor(id) {
+  let s = await getScript(id);
+  if (!s) return go('#/');
+  const guideBlob = s.guide ? await idb.get('blobs', 'guide-' + s.id).catch(() => null) : null;
+  app.innerHTML = `
+  <div class="page">
+    <div class="top"><button class="back" id="back" aria-label="Volver">${ICON.back}</button><h1>Guion</h1>
+      <button class="btn small ghost bad" id="del">Borrar</button></div>
+    <input type="text" id="title" placeholder="Título (por ejemplo: Exposición de inglés)" value="${esc(s.title)}">
+    <div class="toolbar">
+      <button class="btn" id="paste">Pegar</button>
+      <label class="btn">Importar texto<input type="file" id="importTxt" accept=".txt,.md,text/plain" hidden></label>
+      <button class="btn" id="clean">Limpiar texto</button>
+      <span class="grow"></span>
+      <select id="lang" style="width:auto"><option value="es">Español</option><option value="en">Inglés</option></select>
+    </div>
+    <textarea class="script" id="text" placeholder="Pega aquí lo que vas a decir.&#10;&#10;Deja una línea vacía entre párrafos. Las marcas de abajo son opcionales: el texto sigue tu voz solo.">${esc(s.text)}</textarea>
+    <div class="toolbar" id="marks">
+      ${MARK_HELP.map((m) => `<button class="btn" data-m="${esc(m.mark)}" title="${esc(m.label)}">${esc(m.mark)}</button>`).join('')}
+    </div>
+    <div class="stat" id="stats"></div>
+    <details class="more"><summary>¿Qué hace cada marca?</summary>
+      <div class="marks-help" style="margin-top:8px">${MARK_HELP.map((m) => `<code>${esc(m.mark)}</code><span>${esc(m.label)}</span>`).join('')}
+      <code>línea vacía</code><span>Cambio de párrafo (pausa un poco más)</span></div>
+      <p class="small muted">Comas y puntos ya hacen pausas solas. Si usas el modo voz, casi nunca necesitas marcas.</p>
+    </details>
+
+    <div class="card" style="margin-top:14px">
+      <h2>Audio de guía <span class="tag">opcional</span></h2>
+      <p class="small muted" style="margin-top:0">Carga un audio o video (MP3, MP4, M4A, WAV…). Lo escuchas de fondo sin que quede en tu video, y la app saca de él los tiempos de tu letra.</p>
+      <div id="guideBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>Ritmo</h2>
+      <div id="rhythmBox" class="small"></div>
+    </div>
+  </div>
+  <div class="bar-bottom">
+    <button class="btn" id="practice">Ensayar</button>
+    <button class="btn rec" id="record">${ICON.rec.replace('<svg', '<svg width="18" height="18"')} Grabar</button>
+  </div>`;
+  const ta = $('#text'), title = $('#title'), langSel = $('#lang');
+  langSel.value = s.lang || 'es';
+  let saveT = 0, langTouched = !!s.langManual;
+  const persistNow = async () => { s.text = ta.value; s.title = title.value.trim(); s.lang = langSel.value; s.langManual = langTouched; await saveScript(s); };
+  const schedule = () => { clearTimeout(saveT); saveT = setTimeout(persistNow, 400); renderStats(); };
+  const renderStats = () => {
+    const p = parseScript(ta.value, langSel.value);
+    const plan = buildPlan(p, settings.wpm);
+    $('#stats').innerHTML = `<span><b>${p.words.length}</b> palabras</span><span>Unos <b>${fmtTime(plan.total)}</b> a ${settings.wpm} palabras por minuto</span>`;
+  };
+  ta.addEventListener('input', () => {
+    if (!langTouched && ta.value.length > 80) { const l = detectLang(ta.value); if (l !== langSel.value) langSel.value = l; }
+    if (s.guideMap) s.guideStale = true; if (s.learned) s.learnedStale = true;
+    schedule();
+  });
+  title.addEventListener('input', schedule);
+  langSel.onchange = () => { langTouched = true; schedule(); };
+  renderStats();
+  $('#back').onclick = async () => { await persistNow(); go('#/'); };
+  $('#del').onclick = async () => { if (confirm('¿Borrar este guion?')) { await idb.del('scripts', s.id); await idb.del('blobs', 'guide-' + s.id).catch(() => {}); go('#/'); } };
+  $('#paste').onclick = async () => {
+    try { const t = await navigator.clipboard.readText(); if (!t) return toast('No hay texto copiado'); insertAt(ta, cleanPastedText(t)); schedule(); } catch { toast('Mantén presionado el cuadro y elige Pegar'); ta.focus(); }
+  };
+  $('#importTxt').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; ta.value = cleanPastedText(await f.text()); if (!title.value) title.value = f.name.replace(/\.[^.]+$/, ''); schedule(); };
+  $('#clean').onclick = () => { ta.value = cleanPastedText(ta.value, { dropStageDirections: confirm('¿Quitar también las acotaciones entre paréntesis?') }); schedule(); toast('Texto limpio'); };
+  $$('#marks [data-m]').forEach((b) => b.onclick = () => { insertAt(ta, ' ' + b.dataset.m + ' '); schedule(); });
+  ta.addEventListener('blur', persistNow);
+  cleanup = persistNow;
+
+  // ritmo
+  const renderRhythm = () => {
+    const parts = [];
+    if (s.learned) parts.push(`<div class="row"><span class="grow">Ritmo aprendido de tu ensayo del ${new Date(s.learned.date).toLocaleDateString()}${s.learnedStale ? ' <span class="warn">(cambiaste el texto; vuelve a ensayar)</span>' : ''}.</span><button class="btn small" id="forget">Olvidar</button></div>`);
+    else parts.push('<p class="muted" style="margin:0">Ensaya una vez con el modo voz y la app guarda tu ritmo para las siguientes veces.</p>');
+    parts.push(`<div class="range" style="margin-top:10px"><label class="muted">Velocidad base (si no usas la voz): <b id="wpmv">${settings.wpm}</b> palabras por minuto</label><span></span><input type="range" id="wpm" min="80" max="220" step="5" value="${settings.wpm}"></div>`);
+    $('#rhythmBox').innerHTML = parts.join('');
+    const f = $('#forget'); if (f) f.onclick = async () => { delete s.learned; await saveScript(s); renderRhythm(); };
+    $('#wpm').oninput = (e) => { settings.wpm = +e.target.value; $('#wpmv').textContent = settings.wpm; renderStats(); saveSettings(); };
+  };
+  renderRhythm();
+
+  // audio de guía
+  const renderGuide = (blob) => {
+    const box = $('#guideBox');
+    if (!s.guide) {
+      box.innerHTML = `<label class="btn">Cargar audio o video<input type="file" id="gfile" accept="audio/*,video/*,.mp3,.mp4,.m4a,.wav,.ogg,.webm,.mov,.aac,.flac" hidden></label>`;
+      $('#gfile').onchange = async (e) => {
+        const f = e.target.files[0]; if (!f) return;
+        box.innerHTML = '<p class="muted">Preparando el archivo…</p>';
+        try {
+          const a = await audioOnlyBlob(f);
+          await idb.put('blobs', a, 'guide-' + s.id);
+          s.guide = { name: f.name, size: a.size, added: Date.now() }; delete s.guideMap; await saveScript(s);
+          renderGuide(a);
+        } catch (err) { toast(err.message || 'No pude leer ese archivo'); s.guide = null; renderGuide(); }
+      };
+      return;
+    }
+    const gm = s.guideMap;
+    box.innerHTML = `
+      <div class="row"><b class="grow">${esc(s.guide.name)}</b><button class="btn small ghost" id="gdel">Quitar</button></div>
+      <div id="gstate" class="small" style="margin:8px 0"></div>
+      <div class="progress hide" id="gprog"><i></i></div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn small primary" id="galign">${gm ? 'Volver a sacar los tiempos' : 'Sacar los tiempos de la letra'}</button>
+        ${gm ? '<button class="btn small" id="gkaraoke">Escuchar con la letra</button>' : ''}
+      </div>`;
+    const st = $('#gstate');
+    if (gm) {
+      const pct = Math.round(gm.coverage * 100);
+      st.innerHTML = gm.method === 'voz'
+        ? `<span class="${pct >= 70 ? 'ok' : 'warn'}">Tiempos listos: reconocí el ${pct}% de las palabras</span> y el resto lo estimé por sílabas. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
+        : `<span class="warn">Tiempos estimados por pausas y sílabas</span> (el reconocedor de voz no estaba disponible). Duración ${fmtTime(gm.duration)}.`;
+    } else st.innerHTML = '<span class="muted">Aún no tiene tiempos. Asegúrate de que la letra de arriba sea la del audio.</span>';
+    $('#gdel').onclick = async () => { await idb.del('blobs', 'guide-' + s.id); s.guide = null; delete s.guideMap; await saveScript(s); renderGuide(); };
+    $('#galign').onclick = async () => {
+      await persistNow();
+      const parsed = parseScript(s.text, s.lang);
+      if (parsed.words.length < 3) return toast('Primero pega la letra del discurso');
+      const b = blob || await idb.get('blobs', 'guide-' + s.id);
+      const prog = $('#gprog'); prog.classList.remove('hide');
+      $('#galign').disabled = true;
+      try {
+        const res = await analyzeGuide(b, parsed, (msg, p) => { st.textContent = msg; prog.firstElementChild.style.width = Math.round(p * 100) + '%'; });
+        s.guideMap = res; s.guideStale = false; await saveScript(s);
+        toast(res.method === 'voz' ? `Listo: reconocí el ${Math.round(res.coverage * 100)}% de tu letra` : 'Listo: tiempos estimados por pausas');
+      } catch (err) { console.error(err); toast('No pude analizar la guía: ' + (err.message || err)); }
+      renderGuide(b);
+    };
+    const k = $('#gkaraoke'); if (k) k.onclick = async () => { await persistNow(); settings.mode = 'guia'; saveSettings(); go('#/prompter/' + s.id); };
+  };
+  renderGuide(guideBlob);
+
+  const launch = async (rec) => {
+    await persistNow();
+    if (parseScript(ta.value, langSel.value).words.length < 1) return toast('Escribe o pega el texto primero');
+    try { await document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }); } catch (e) { /* no pasa nada */ }
+    go('#/prompter/' + s.id + (rec ? '/grabar' : ''));
+  };
+  $('#practice').onclick = () => launch(false);
+  $('#record').onclick = () => launch(true);
+}
+
+function insertAt(ta, str) {
+  const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+  ta.value = ta.value.slice(0, a) + str + ta.value.slice(b);
+  ta.selectionStart = ta.selectionEnd = a + str.length; ta.focus();
+  ta.dispatchEvent(new Event('input'));
+}
+
+// ---------------- teleprompter ----------------
+const MODES = [
+  { id: 'voz', label: 'Voz', help: 'Sigue tu lectura y te espera en pausas e improvisaciones' },
+  { id: 'ritmo', label: 'Ritmo', help: 'Velocidad fija con tus marcas' },
+  { id: 'mapa', label: 'Aprendido', help: 'El ritmo de tu último ensayo o de la guía' },
+  { id: 'guia', label: 'Guía', help: 'Al tiempo exacto del audio de guía' },
+  { id: 'manual', label: 'Manual', help: 'Solo se mueve cuando tú lo mueves' },
+];
+
+async function viewPrompter(id, recordMode) {
+  const s = await getScript(id);
+  if (!s) return go('#/');
+  const parsed = parseScript(s.text, s.lang);
+  const plan = buildPlan(parsed, settings.wpm);
+  const guideBlob = s.guide ? await idb.get('blobs', 'guide-' + s.id).catch(() => null) : null;
+  const guideMap = s.guideMap && !s.guideStale && s.guideMap.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.guideMap.start) } : null;
+  const learnedMap = s.learned && s.learned.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.learned.start) } : null;
+  let refMap = learnedMap || guideMap;
+  if (settings.mode === 'guia' && !(guideBlob && guideMap)) settings.mode = 'voz';
+  if (settings.mode === 'mapa' && !refMap) settings.mode = 'voz';
+
+  app.innerHTML = `
+  <div class="stage ${settings.showCamera ? '' : 'nocam'}" id="stage">
+    <video class="cam ${settings.facing === 'user' ? 'front' : ''}" id="cam" muted playsinline autoplay></video>
+    <div class="viewport" id="vp"><div class="cue"><i></i></div></div>
+    <div class="hud topbar">
+      <button class="ib" id="exit" aria-label="Salir">${ICON.back}</button>
+      <div class="meter" id="meter"><i></i></div>
+      <div class="status" id="status">Preparando…</div>
+      <span class="timer hide" id="timer">0:00</span>
+      <button class="modebtn" id="modeBtn"></button>
+    </div>
+    <div class="hud botbar">
+      <button class="ib" id="restart" aria-label="Volver al inicio">${ICON.restart}</button>
+      <button class="ib" id="slower" aria-label="Más lento">${ICON.minus}</button>
+      <button class="ib big" id="play" aria-label="Iniciar o pausar">${ICON.play}</button>
+      <button class="ib" id="faster" aria-label="Más rápido">${ICON.plus}</button>
+      <button class="ib" id="gear" aria-label="Ajustes">${ICON.gear}</button>
+      ${recordMode ? `<button class="ib recb" id="recBtn" aria-label="Grabar">${ICON.rec}</button>` : ''}
+    </div>
+    <div class="pbar"><i id="pfill"></i></div>
+    <div class="count hide" id="count"></div>
+    <div class="calib hide" id="calib"><b></b><span></span></div>
+    <div class="sheet" id="sheet"></div>
+  </div>`;
+  const stage = $('#stage'), vp = $('#vp'), statusEl = $('#status'), cam = $('#cam');
+  const P = new Prompter(vp, parsed, { plan, map: settings.mode === 'guia' ? guideMap : refMap, settings });
+  P.applySettings(settings);
+  P.setMode(settings.mode);
+  P.speedMul = 1;
+
+  // ----- audio, cámara, voz -----
+  let stream = null, ctx = null, mic = null, recog = null, recorder = null, guide = null, wake = null, mixDest = null;
+  let speechLog = []; let recStartPerf = 0; let alive = true;
+  const lmReady = recordMode && settings.gazeCalib ? loadLandmarker().catch((e) => { console.warn('detector de rostro', e); return null; }) : null;
+  const setStatus = (t) => { statusEl.textContent = t; };
+  P.onStatus = setStatus;
+  P.onProgress = (f, remain) => { $('#pfill').style.width = (f * 100).toFixed(1) + '%'; };
+  P.onEnd = () => { if (!recorder) toast('Llegaste al final'); else setStatus('Fin del texto · toca ■ para terminar'); };
+
+  async function ensureMedia() {
+    if (stream) return stream;
+    const wantVideo = recordMode || settings.showCamera;
+    const processing = settings.audioMode !== 'natural';
+    const constraints = {
+      audio: { echoCancellation: true, noiseSuppression: processing, autoGainControl: processing, channelCount: 1 },
+      video: wantVideo ? { facingMode: settings.facing, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } } : false,
+    };
+    try { stream = await navigator.mediaDevices.getUserMedia(constraints); }
+    catch (e) {
+      if (wantVideo) { try { stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true }); } catch (e2) { throw e2; } } else throw e;
+    }
+    if (stream.getVideoTracks().length) { cam.srcObject = stream; cam.play().catch(() => {}); }
+    ctx = ctx || new AudioContext({ latencyHint: 'interactive' });
+    if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+    mic = new MicGraph();
+    await mic.attach(stream, ctx);
+    P.vad = mic.vad;
+    const meter = $('#meter i');
+    mic.onLevel = (rms, vad) => { meter.style.height = Math.min(100, Math.sqrt(rms) * 260) + '%'; $('#meter').classList.toggle('voice', vad.speaking); };
+    mic.onVadChange = (speaking, now) => { if (recStartPerf) speechLog.push({ t: (now - recStartPerf) / 1000, speaking }); };
+    if (guideBlob) await setupGuide();
+    return stream;
+  }
+
+  async function setupGuide() {
+    guide = new GuidePlayer(ctx);
+    await guide.load(guideBlob);
+    guide.setVolume(settings.guideVolume);
+    P.guide = guide; P.guideFollow = settings.guideFollow;
+  }
+
+  async function startVoice() {
+    if (recog || !mic) return;
+    if (!(await modelAvailable(parsed.lang))) { setStatus('Modo voz por silencio (el reconocedor no está en este servidor)'); return; }
+    try {
+      const model = await getModel(parsed.lang, setStatus);
+      if (!alive) return;
+      const matcher = new LiveMatcher(parsed.units, parsed.lang);
+      const u0 = parsed.units.findIndex((x) => x.wi >= Math.floor(P.p));
+      matcher.reset(u0 < 0 ? 0 : u0);
+      P.matcher = matcher;
+      recog = new LiveRecognizer(model, ctx.sampleRate, grammarFor(parsed), (words) => {
+        const r = matcher.feed(words);
+        if (r && r.moved) P.onVoiceMatch(r.pos);
+      });
+      mic.onPcm = (pcm, sr) => recog && recog.push(pcm, sr);
+      mic.setPcm(true);
+      setStatus('Te escucho: empieza a leer');
+    } catch (e) { console.warn(e); setStatus('No pude cargar el reconocedor; sigo por silencio'); }
+  }
+  function stopVoice() { if (mic) mic.setPcm(false); if (recog) recog.stop(); recog = null; P.matcher = null; }
+
+  const ensureForMode = async () => {
+    if (['voz', 'ritmo', 'mapa', 'guia'].includes(P.mode) || recordMode) await ensureMedia();
+    if (P.mode === 'voz') await startVoice(); else stopVoice();
+  };
+
+  // ----- interfaz -----
+  const playBtn = $('#play');
+  const refreshPlay = () => { playBtn.innerHTML = P.running ? ICON.pause : ICON.play; };
+  const modeBtn = $('#modeBtn');
+  const refreshMode = () => { modeBtn.textContent = MODES.find((m) => m.id === P.mode).label + ' ▾'; };
+  refreshMode();
+
+  let hudT = 0;
+  const showHud = () => { stage.classList.remove('clean'); clearTimeout(hudT); if (P.running && settings.cleanHud && recorder) hudT = setTimeout(() => stage.classList.add('clean'), 3000); };
+
+  const toggle = async () => {
+    if (!P.running) { await ensureForMode().catch((e) => toast(mediaError(e))); }
+    P.toggle(); refreshPlay(); showHud();
+  };
+  playBtn.onclick = (e) => { e.stopPropagation(); toggle(); };
+  $('#restart').onclick = (e) => { e.stopPropagation(); P.setPos(0); P.ended = false; };
+  $('#slower').onclick = (e) => { e.stopPropagation(); adjustSpeed(-1); };
+  $('#faster').onclick = (e) => { e.stopPropagation(); adjustSpeed(1); };
+  function adjustSpeed(d) {
+    P.speedMul = Math.max(0.5, Math.min(2, +(P.speedMul + d * 0.05).toFixed(2)));
+    toast(`Velocidad ${Math.round(P.speedMul * 100)}%`, 1000);
+  }
+  $('#exit').onclick = (e) => { e.stopPropagation(); exitPrompter(); };
+  modeBtn.onclick = (e) => { e.stopPropagation(); openSheet('modes'); };
+  $('#gear').onclick = (e) => { e.stopPropagation(); openSheet('settings'); };
+
+  // toques y arrastre sobre el texto
+  let down = null, moved = false;
+  vp.addEventListener('pointerdown', (e) => { down = { y: e.clientY, p: P.p }; moved = false; });
+  vp.addEventListener('pointermove', (e) => {
+    if (!down) return;
+    const dy = e.clientY - down.y;
+    if (Math.abs(dy) > 10) { moved = true; P.dragging = true; P.setPos(down.p); P.dragBy(-dy * (settings.mirrorY ? -1 : 1)); }
+  });
+  const endDrag = () => { if (down && !moved) { if (stage.classList.contains('clean')) showHud(); else if ($('#sheet').classList.contains('on')) closeSheet(); else toggle(); } P.dragging = false; down = null; };
+  vp.addEventListener('pointerup', endDrag); vp.addEventListener('pointercancel', () => { P.dragging = false; down = null; });
+  vp.addEventListener('wheel', (e) => { P.dragging = true; P.dragBy(e.deltaY * 0.5); clearTimeout(vp._w); vp._w = setTimeout(() => (P.dragging = false), 150); }, { passive: true });
+
+  const onKey = (e) => {
+    if (e.target.closest && e.target.closest('.sheet')) return;
+    const k = e.key;
+    if (k === ' ' || k === 'Enter' || k === 'b' || k === 'B' || k === '.') { e.preventDefault(); toggle(); }
+    else if (k === 'ArrowDown' || k === 'PageDown' || k === 'ArrowRight') { e.preventDefault(); P.jumpLines(1); }
+    else if (k === 'ArrowUp' || k === 'PageUp' || k === 'ArrowLeft') { e.preventDefault(); P.jumpLines(-1); }
+    else if (k === '+' || k === '=') adjustSpeed(1);
+    else if (k === '-') adjustSpeed(-1);
+    else if (k === 'Escape') { if ($('#sheet').classList.contains('on')) closeSheet(); else exitPrompter(); }
+    else if ((k === 'r' || k === 'R') && recordMode) toggleRecord();
+    showHud();
+  };
+  window.addEventListener('keydown', onKey);
+  const onResize = () => P.layout();
+  window.addEventListener('resize', onResize);
+
+  // ----- hoja de ajustes -----
+  const sheet = $('#sheet');
+  function closeSheet() { sheet.classList.remove('on'); }
+  function openSheet(which) {
+    if (which === 'modes') {
+      sheet.innerHTML = `<div class="grab"></div><h3>¿Cómo avanza el texto?</h3><div class="list">
+        ${MODES.map((m) => {
+          const disabled = (m.id === 'guia' && !(guideBlob && guideMap)) || (m.id === 'mapa' && !refMap);
+          const why = m.id === 'guia' && !(guideBlob && guideMap) ? 'Carga un audio de guía y saca los tiempos de la letra' : m.id === 'mapa' && !refMap ? 'Ensaya una vez en modo voz o saca los tiempos de una guía' : m.help;
+          return `<button class="item" data-mode="${m.id}" ${disabled ? 'disabled style="opacity:.45"' : ''}><div class="grow"><div class="t">${m.label}${P.mode === m.id ? ' ✓' : ''}</div><div class="s">${esc(why)}</div></div></button>`;
+        }).join('')}</div>`;
+      $$('[data-mode]', sheet).forEach((b) => b.onclick = async () => {
+        if (b.disabled) return;
+        const wasRunning = P.running; P.pause();
+        settings.mode = b.dataset.mode; saveSettings();
+        if (settings.mode === 'mapa' || settings.mode === 'guia' || settings.mode === 'voz') P.opts.map = settings.mode === 'guia' ? (guideMap || refMap) : refMap;
+        P.setMode(settings.mode); refreshMode(); closeSheet();
+        if (wasRunning) { await ensureForMode(); P.start(); }
+        refreshPlay();
+      });
+    } else {
+      sheet.innerHTML = `<div class="grab"></div><h3>Ajustes</h3>
+        <div class="sec">Texto</div>
+        ${rangeRow('fontSize', 'Tamaño de letra', 22, 96, 1, 'px')}
+        ${rangeRow('colWidth', 'Ancho de la columna', 30, 96, 1, '%')}
+        ${rangeRow('lineHeight', 'Espacio entre renglones', 1.1, 1.9, 0.05, '')}
+        ${rangeRow('cuePos', 'Altura de la línea de lectura', 8, 60, 1, '%')}
+        <p class="small muted">Deja la línea de lectura cerca de la cámara y la columna angosta: así los ojos casi no se mueven.</p>
+        ${switchRow('align', 'Texto centrado', settings.align === 'center')}
+        ${switchRow('mirrorX', 'Espejo horizontal (vidrio de teleprompter)', settings.mirrorX)}
+        ${switchRow('mirrorY', 'Espejo vertical', settings.mirrorY)}
+        <div class="sec">Ritmo</div>
+        ${switchRow('pauseOnSilence', 'Pausar cuando me quedo callado', settings.pauseOnSilence)}
+        <div class="sec">Cámara y audio</div>
+        ${switchRow('showCamera', 'Verme detrás del texto', settings.showCamera)}
+        <label class="f">Cámara</label><div class="seg" data-seg="facing"><button data-v="user">Frontal</button><button data-v="environment">Trasera</button></div>
+        <label class="f">Calidad del video</label><div class="seg" data-seg="quality">${Object.entries(QUALITY).map(([k, q]) => `<button data-v="${k}">${q.label}</button>`).join('')}</div>
+        <label class="f">Audio</label><div class="seg" data-seg="audioMode"><button data-v="voz">Voz limpia</button><button data-v="natural">Natural (sin filtros)</button></div>
+        <label class="f">Cuenta regresiva</label><div class="seg" data-seg="countdown"><button data-v="0">No</button><button data-v="3">3 s</button><button data-v="5">5 s</button></div>
+        ${switchRow('cleanHud', 'Ocultar botones mientras grabo', settings.cleanHud)}
+        ${switchRow('autoTrim', 'Recortar silencios del inicio y el final', settings.autoTrim)}
+        ${switchRow('gazeCalib', 'Calibrar la mirada en la cuenta regresiva', settings.gazeCalib)}
+        ${guideBlob ? `<div class="sec">Audio de guía</div>
+          ${rangeRow('guideVolume', 'Volumen de la guía', 0, 1, 0.05, '')}
+          ${switchRow('guideFollow', 'En modo voz, la guía me sigue y me espera', settings.guideFollow)}
+          ${switchRow('guideMix', 'Que la guía también quede en el video', settings.guideMix)}
+          <p class="small muted">Usa audífonos para que el micrófono no oiga la guía.</p>` : ''}
+        <div class="row" style="margin-top:14px"><button class="btn grow" id="sclose">Listo</button></div>`;
+      $$('input[type=range]', sheet).forEach((r) => r.oninput = () => { settings[r.dataset.k] = +r.value; r.previousElementSibling.querySelector('b').textContent = fmtVal(r); P.applySettings(settings); if (r.dataset.k === 'guideVolume' && guide) guide.setVolume(settings.guideVolume); saveSettings(); });
+      $$('input[type=checkbox]', sheet).forEach((c) => c.onchange = () => {
+        const k = c.dataset.k;
+        if (k === 'align') settings.align = c.checked ? 'center' : 'left'; else settings[k] = c.checked;
+        if (k === 'showCamera') { stage.classList.toggle('nocam', !settings.showCamera); if (settings.showCamera) ensureMedia().catch(() => {}); }
+        if (k === 'guideFollow') P.guideFollow = settings.guideFollow;
+        if (k === 'guideMix' && guide) guide.setMixed(settings.guideMix && !!recorder);
+        P.applySettings(settings); saveSettings();
+      });
+      $$('[data-seg]', sheet).forEach((g) => {
+        const k = g.dataset.seg;
+        $$('button', g).forEach((b) => { b.classList.toggle('on', String(settings[k]) === b.dataset.v); b.onclick = async () => {
+          settings[k] = k === 'countdown' ? +b.dataset.v : b.dataset.v; saveSettings();
+          $$('button', g).forEach((x) => x.classList.toggle('on', x === b));
+          if ((k === 'facing' || k === 'audioMode') && stream && !recorder) { stopMedia(); cam.classList.toggle('front', settings.facing === 'user'); await ensureForMode().catch((e) => toast(mediaError(e))); }
+        }; });
+      });
+      $('#sclose', sheet).onclick = closeSheet;
+    }
+    sheet.classList.add('on');
+  }
+  const fmtVal = (r) => (r.dataset.u === '%' || r.dataset.u === 'px' ? r.value + r.dataset.u : r.step < 1 ? (+r.value).toFixed(2) : r.value);
+  function rangeRow(k, label, min, max, step, u) { const v = settings[k]; return `<div class="rg"><div class="rg-h"><span>${label}</span><b>${u === '%' || u === 'px' ? v + u : step < 1 ? (+v).toFixed(2) : v}</b></div><input type="range" data-k="${k}" data-u="${u}" min="${min}" max="${max}" step="${step}" value="${v}"></div>`; }
+  function switchRow(k, label, on) { return `<label class="switch"><span>${label}</span><input type="checkbox" data-k="${k}" ${on ? 'checked' : ''}></label>`; }
+
+  // ----- grabación -----
+  let timerT = 0;
+  async function toggleRecord() {
+    if (recorder && recorder.state === 'recording') return stopRecording();
+    try { await ensureMedia(); } catch (e) { return toast(mediaError(e), 5000); }
+    if (P.mode === 'voz') await startVoice();
+    const free = await storageEstimate();
+    if (free && free.free < 300e6) toast('Queda poco espacio en el equipo; la grabación podría cortarse', 4000);
+    await persist();
+    recorder = new Recorder();
+    recorder.onError = (e) => { console.error(e); toast('La grabación tuvo un problema: ' + (e.message || e), 6000); };
+    let audioTrack = stream.getAudioTracks()[0];
+    if (guide && settings.guideMix) {
+      mixDest = ctx.createMediaStreamDestination();
+      ctx.createMediaStreamSource(stream).connect(mixDest);
+      guide.connectMix(mixDest); guide.setMixed(true);
+      audioTrack = mixDest.stream.getAudioTracks()[0];
+    }
+    P.pause(); P.setPos(0); P.ended = false; refreshPlay();
+    try { await recorder.start(stream, audioTrack, { quality: settings.quality }); }
+    catch (e) { console.error(e); recorder = null; return toast('No pude empezar a grabar: ' + (e.message || e), 6000); }
+    recStartPerf = performance.now(); speechLog = [];
+    try { wake = await navigator.wakeLock?.request('screen'); } catch (e) { /* opcional */ }
+    const recBtn = $('#recBtn'); recBtn.classList.add('on'); recBtn.innerHTML = ICON.stop;
+    const timer = $('#timer'); timer.classList.remove('hide');
+    timerT = setInterval(() => { timer.textContent = fmtTime(recorder ? recorder.elapsed() : 0); }, 250);
+    // cuenta regresiva y arranque del texto
+    const n = settings.countdown;
+    const countEl = $('#count');
+    let calibrator = null;
+    if (settings.gazeCalib && n >= 3 && lmReady && settings.facing === 'user') { const lm = await lmReady; if (lm) { calibrator = new LiveCalibrator(lm, cam); calibrator.start(); } }
+    const calibEl = $('#calib');
+    for (let i = n; i > 0; i--) {
+      countEl.textContent = i; countEl.classList.remove('hide');
+      if (calibrator) {
+        const phase = i > 1 ? 'cam' : 'text';
+        calibrator.setPhase(phase);
+        calibEl.classList.remove('hide');
+        calibEl.dataset.phase = phase; calibEl.style.top = phase === 'text' ? `calc(${settings.cuePos}% - 70px)` : '';
+        calibEl.querySelector('span').textContent = phase === 'cam' ? 'Mira al lente de la cámara' : 'Ahora mira la línea de lectura';
+      }
+      await sleep(1000); if (!recorder) { calibrator && calibrator.stop(); return; }
+    }
+    countEl.classList.add('hide'); calibEl.classList.add('hide');
+    if (calibrator) { recorder.meta.calib = calibrator.stop(); }
+    P.runStart = performance.now(); P.cross.fill(null); P.lastIdx = -1;
+    P.start(); refreshPlay(); showHud();
+  }
+
+  async function stopRecording() {
+    clearInterval(timerT);
+    const recBtn = $('#recBtn'); recBtn.classList.remove('on'); recBtn.innerHTML = ICON.rec;
+    P.pause(); refreshPlay(); stage.classList.remove('clean');
+    const ov = overlay('Preparando tu video…', 'Ordeno el archivo para que muestre la duración correcta. Tarda unos segundos.');
+    try {
+      const raw = await recorder.stop();
+      const rec = recorder; recorder = null;
+      learnFromRun(true);
+      const dur = raw.meta.seconds;
+      let trim = null;
+      if (settings.autoTrim) {
+        const firstSpeech = speechLog.find((x) => x.speaking);
+        const lastQuiet = [...speechLog].reverse().find((x) => !x.speaking);
+        const startT = firstSpeech ? Math.max(0, firstSpeech.t - 0.6) : 0;
+        let endT = lastQuiet && lastQuiet.t > startT ? Math.min(dur, lastQuiet.t + 0.9) : dur;
+        if (speechLog.length && speechLog[speechLog.length - 1].speaking) endT = dur;
+        if (endT - startT > 1.5 && (startT > 0.3 || dur - endT > 0.5)) trim = { start: startT, end: endT };
+      }
+      const title = (s.title || 'Discurso').replace(/[\\/:*?"<>|]+/g, '').slice(0, 60);
+      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '-');
+      const finalName = `${title} ${stamp}.mp4`;
+      const { file, info } = await finalizeTake(raw, finalName, { trim, onProgress: (p) => ov.progress(p) });
+      const take = { id: rec.id, scriptId: s.id, calib: raw.meta.calib || null, name: file.name, created: Date.now(), duration: info.duration, size: file.size, width: info.video?.width, height: info.video?.height, recorded: dur, trimmed: !!trim };
+      if (!(file instanceof File) || !(await getFile(file.name).catch(() => null))) take.blob = true, await idb.put('blobs', file, 'take-' + take.id);
+      await idb.put('takes', take);
+      ov.close();
+      go('#/toma/' + take.id);
+    } catch (e) { console.error(e); ov.close(); toast('No pude preparar el video: ' + (e.message || e), 6000); }
+  }
+  if (recordMode) $('#recBtn').onclick = (e) => { e.stopPropagation(); toggleRecord(); };
+
+  // Aprender el ritmo de esta pasada
+  function learnFromRun(silent) {
+    if (P.mode !== 'voz') return;
+    const cross = P.runCrossTimes();
+    const known = cross.filter((x) => x != null).length;
+    if (known < Math.max(6, parsed.words.length * 0.6)) return;
+    const m = mapFromRun(cross, parsed.words.length);
+    if (!m) return;
+    s.learned = { start: Array.from(m.start), date: Date.now() }; s.learnedStale = false;
+    saveScript(s);
+    if (!silent) toast('Guardé tu ritmo de este ensayo');
+  }
+
+  function stopMedia() {
+    stopVoice();
+    if (mic) mic.detach(); mic = null; P.vad = null;
+    if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null;
+  }
+  async function exitPrompter() {
+    if (recorder && recorder.state === 'recording') { if (!confirm('¿Salir y descartar esta grabación?')) return; await recorder.cancel(); recorder = null; }
+    learnFromRun(false);
+    try { if (document.fullscreenElement) await document.exitFullscreen(); } catch (e) { /* nada */ }
+    go('#/guion/' + s.id);
+  }
+
+  // ----- bucle -----
+  let raf = 0;
+  const loop = (now) => { P.frame(now); raf = requestAnimationFrame(loop); };
+  raf = requestAnimationFrame(loop);
+  setStatus(recordMode ? 'Toca ● para grabar, o ▶ para probar sin grabar' : 'Toca ▶ o el texto para empezar');
+  if (recordMode || settings.showCamera) ensureMedia().then(() => { if (P.mode === 'voz') startVoice(); }).catch((e) => setStatus(mediaError(e)));
+
+  cleanup = async () => {
+    alive = false; cancelAnimationFrame(raf); clearInterval(timerT);
+    window.removeEventListener('keydown', onKey); window.removeEventListener('resize', onResize);
+    if (recorder && recorder.state === 'recording') await recorder.cancel();
+    if (guide) guide.pause();
+    stopMedia();
+    try { wake && wake.release(); } catch (e) { /* nada */ }
+    try { ctx && ctx.close(); } catch (e) { /* nada */ }
+  };
+}
+
+function mediaError(e) {
+  const n = e && e.name;
+  if (n === 'NotAllowedError') return 'Necesito permiso de cámara y micrófono. Actívalo en el candado de la barra de direcciones.';
+  if (n === 'NotFoundError') return 'No encontré cámara o micrófono.';
+  if (n === 'NotReadableError') return 'Otra app está usando la cámara o el micrófono.';
+  return 'No pude abrir la cámara o el micrófono: ' + (e && e.message || e);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function overlay(title, text) {
+  const el = document.createElement('div'); el.className = 'overlay';
+  el.innerHTML = `<div class="box"><h3 style="margin-top:0">${esc(title)}</h3><p>${esc(text)}</p><div class="progress"><i></i></div></div>`;
+  document.body.appendChild(el);
+  return { progress: (p) => { el.querySelector('.progress i').style.width = Math.round(p * 100) + '%'; }, text: (t) => { el.querySelector('p').textContent = t; }, close: () => el.remove() };
+}
+
+// ---------------- revisión y exportación ----------------
+async function takeFile(take) {
+  if (take.blob) return idb.get('blobs', 'take-' + take.id);
+  return getFile(take.name);
+}
+
+async function viewReview(id) {
+  const take = await idb.get('takes', id);
+  if (!take) return go('#/');
+  let file;
+  try { file = await takeFile(take); } catch { app.innerHTML = '<div class="page"><p>No encontré el archivo de este video.</p></div>'; return; }
+  const url = URL.createObjectURL(file);
+  const info = await probe(file).catch(() => null);
+  const okDur = info && info.duration > 0.5 && Math.abs(info.duration - take.duration) < 2;
+  const script = take.scriptId ? await getScript(take.scriptId) : null;
+  app.innerHTML = `
+  <div class="page">
+    <div class="top"><button class="back" id="back">${ICON.back}</button><h1>Tu video</h1></div>
+    <video class="review" src="${url}" controls playsinline preload="metadata"></video>
+    <div class="${okDur ? 'check' : 'check warn'}" style="margin:10px 0">${okDur
+      ? `✓ Revisado: dura ${fmtTime(info.duration)}, tiene imagen y sonido, y está en MP4 normal (H.264 + AAC) que WhatsApp y la galería leen bien.`
+      : 'No pude confirmar la duración. Si al compartirlo se ve mal, usa "Reparar".'}</div>
+    <dl class="kv"><dt>Archivo</dt><dd>${esc(file.name || take.name)}</dd><dt>Peso</dt><dd>${fmtSize(file.size)}</dd>
+      ${info && info.video ? `<dt>Imagen</dt><dd>${info.video.width}×${info.video.height}</dd>` : ''}
+      ${take.trimmed ? '<dt>Recorte</dt><dd>Quité el silencio del inicio y el final</dd>' : ''}</dl>
+    <div class="row" style="margin:14px 0"><button class="btn primary grow" id="share">Guardar o compartir</button></div>
+    <div class="card">
+      <h2>Más opciones</h2>
+      <p class="small muted" style="margin-top:0">Para sitios que no aceptan archivos tan grandes.</p>
+      <label class="f">Comprimir a un peso máximo</label>
+      <div class="row"><div class="chips" id="mbChips">${[10, 16, 25, 50, 100].map((m) => `<button class="chip" data-mb="${m}">${m} MB</button>`).join('')}</div>
+        <input type="number" id="mbCustom" placeholder="Otro (MB)" min="2" style="width:120px"><button class="btn small" id="mbGo">Comprimir</button></div>
+      <label class="f">Calidad</label>
+      <div class="chips">${['alta', 'equilibrada', 'ligera'].map((q) => `<button class="chip" data-q="${q}">${q[0].toUpperCase() + q.slice(1)}</button>`).join('')}</div>
+      <label class="f">Dividir en partes</label>
+      <div class="row"><input type="number" id="partMb" placeholder="MB por parte" style="width:140px"><input type="number" id="partMin" placeholder="o minutos" style="width:120px"><button class="btn small" id="partGo">Dividir</button></div>
+      <label class="f">Otros</label>
+      <div class="row"><button class="btn small" id="audio">Solo audio (M4A)</button><button class="btn small" id="link">Compartir por enlace (Drive)</button></div>
+      <div id="outBox" style="margin-top:12px"></div>
+    </div>
+    <div class="card" id="gazeCard">
+      <h2>Corregir la mirada <span class="tag">beta</span></h2>
+      <p class="small muted" style="margin-top:0">Deja tus ojos mirando a la cámara aunque estuvieras leyendo. Respeta parpadeos y miradas a propósito, y se apaga sola si giras mucho la cabeza.${take.calib ? ' <span class="ok">Este video tiene calibración.</span>' : ' Este video no tiene calibración: ajusta la altura si hace falta.'}</p>
+      <div class="range"><label class="small muted">Fuerza: <b id="gsv">100%</b></label><span></span><input type="range" id="gs" min="0" max="100" value="100"></div>
+      <div class="range"><label class="small muted">Naturalidad (movimiento que se conserva): <b id="gnv">12%</b></label><span></span><input type="range" id="gn" min="0" max="35" value="12"></div>
+      ${take.calib ? '' : '<div class="range"><label class="small muted">Altura de la mirada: <b id="ghv">0</b></label><span></span><input type="range" id="gh" min="-6" max="6" value="0"></div>'}
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="gazeGo">Corregir mirada</button>${take.corrected ? '<button class="btn" id="cmp">Ver el original</button>' : ''}</div>
+      <p class="small muted" id="gazeNote" style="margin-bottom:0"></p>
+    </div>
+    <div class="row"><button class="btn" id="again">Grabar otra vez</button><span class="grow"></span><button class="btn ghost bad" id="del">Borrar video</button></div>
+  </div>`;
+  $('#back').onclick = () => go(script ? '#/guion/' + script.id : '#/tomas');
+  $('#share').onclick = () => shareOrDownload(file).then((r) => r === 'downloaded' && toast('Descargado'));
+  $('#again').onclick = () => script ? go('#/prompter/' + script.id + '/grabar') : go('#/');
+  $('#del').onclick = async () => { if (!confirm('¿Borrar este video del equipo?')) return; if (take.blob) await idb.del('blobs', 'take-' + take.id); else await removeFile(take.name); await idb.del('takes', take.id); go(script ? '#/guion/' + script.id : '#/'); };
+  const out = $('#outBox');
+  const job = async (label, fn) => {
+    const ov = overlay(label, 'Lo hago aquí mismo en tu equipo, sin subir nada.');
+    try {
+      const res = await fn((p) => ov.progress(p), (t) => ov.text(t));
+      ov.close();
+      const files = Array.isArray(res) ? res : [res.file || res];
+      out.innerHTML = files.map((f, i) => `<div class="item" style="margin-bottom:6px"><div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${fmtSize(f.size)}</div></div><button class="btn small primary" data-i="${i}">Guardar</button></div>`).join('');
+      $$('[data-i]', out).forEach((b) => b.onclick = () => shareOrDownload(files[+b.dataset.i]));
+    } catch (e) { ov.close(); console.error(e); toast(e.message || String(e), 6000); }
+  };
+  const doMb = (mb) => { if (!(mb >= 2)) return toast('Escribe un peso de al menos 2 MB'); if (file.size <= mb * 1e6) return toast(`Ya pesa ${fmtSize(file.size)}: cabe sin comprimir`); job(`Comprimiendo a ${mb} MB…`, (p, t) => compressToSize(file, mb, p, t)); };
+  $$('#mbChips [data-mb]').forEach((b) => b.onclick = () => doMb(+b.dataset.mb));
+  $('#mbGo').onclick = () => doMb(+$('#mbCustom').value);
+  $$('[data-q]').forEach((b) => b.onclick = () => job('Ajustando la calidad…', (p) => exportPreset(file, b.dataset.q, p)));
+  $('#partGo').onclick = () => { const mb = +$('#partMb').value, min = +$('#partMin').value; if (!mb && !min) return toast('Escribe MB o minutos por parte'); job('Dividiendo en partes…', (p) => splitParts(file, { mb: mb || null, maxSeconds: min ? min * 60 : null }, p)); };
+  $('#audio').onclick = () => job('Sacando el audio…', (p) => audioOnly(file, p));
+  $('#link').onclick = async () => { toast('Elige Drive en el menú: al terminar de subir, toca "Copiar enlace"', 5000); await shareOrDownload(file); };
+  // ----- mirada -----
+  const sl = (id, out, f) => { const el = $('#' + id); if (el) el.oninput = () => { $('#' + out).textContent = f(+el.value); }; };
+  sl('gs', 'gsv', (v) => v + '%'); sl('gn', 'gnv', (v) => v + '%'); sl('gh', 'ghv', (v) => (v > 0 ? '+' : '') + v);
+  let analysis = null;
+  $('#gazeGo').onclick = () => job('Corrigiendo la mirada…', async (p, t) => {
+    if (!analysis) {
+      t('Paso 1 de 2: busco tus ojos en cada cuadro. Lo hago aquí, sin subir nada.');
+      await loadLandmarker();
+      analysis = await analyzeVideo(file, (x) => p(x * 0.45));
+    }
+    const planRes = planCorrection(analysis, { strength: +$('#gs').value / 100, naturalness: +$('#gn').value / 100, calib: take.calib, heightOffset: $('#gh') ? +$('#gh').value * 0.008 : 0 });
+    if (planRes.coverage < 0.3) throw new Error('Casi no encontré tu cara en el video; la corrección no serviría.');
+    t('Paso 2 de 2: muevo el iris y armo el video nuevo.');
+    const name = `${(file.name || take.name).replace(/( \(mirada corregida\))?\.mp4$/i, '')} (mirada corregida).mp4`;
+    const outFile = await renderCorrected(file, analysis, planRes, name, (x) => p(0.45 + x * 0.55));
+    const info2 = await probe(outFile);
+    const t2 = { ...take, id: uid(), name: outFile.name, size: outFile.size, duration: info2.duration, created: Date.now(), corrected: take.id, blob: false };
+    if (!(await getFile(outFile.name).catch(() => null))) { t2.blob = true; await idb.put('blobs', outFile, 'take-' + t2.id); }
+    await idb.put('takes', t2);
+    setTimeout(() => go('#/toma/' + t2.id), 50);
+    return outFile;
+  });
+  const cmp = $('#cmp');
+  if (cmp) {
+    const orig = await idb.get('takes', take.corrected);
+    let origUrl = null, showingOrig = false;
+    cmp.onclick = async () => {
+      const v = $('video.review'); const tNow = v.currentTime; const playing = !v.paused;
+      if (!origUrl && orig) origUrl = URL.createObjectURL(await takeFile(orig));
+      showingOrig = !showingOrig;
+      v.src = showingOrig ? origUrl : url; v.currentTime = tNow; if (playing) v.play();
+      cmp.textContent = showingOrig ? 'Ver el corregido' : 'Ver el original';
+    };
+  }
+  cleanup = () => URL.revokeObjectURL(url);
+}
+
+async function viewTakes() {
+  const takes = (await idb.all('takes')).sort((a, b) => b.created - a.created);
+  app.innerHTML = `<div class="page"><div class="top"><button class="back" id="back">${ICON.back}</button><h1>Mis videos</h1></div>
+    <div class="list">${takes.length ? takes.map((t) => `<button class="item" data-id="${t.id}"><div class="grow"><div class="t">${esc(t.name)}</div><div class="s">${fmtTime(t.duration)} · ${fmtSize(t.size)} · ${new Date(t.created).toLocaleString()}</div></div><span class="muted">›</span></button>`).join('') : '<div class="empty">Aún no has grabado videos.</div>'}</div>
+    <p class="small muted">Los videos quedan guardados dentro de la app en este equipo hasta que los borres. Guárdalos en la galería o en Drive para tenerlos seguros.</p></div>`;
+  $('#back').onclick = () => go('#/');
+  $$('[data-id]').forEach((b) => b.onclick = () => go('#/toma/' + b.dataset.id));
+}
+
+async function viewRepair() {
+  app.innerHTML = `<div class="page"><div class="top"><button class="back" id="back">${ICON.back}</button><h1>Reparar un video</h1></div>
+    <p class="lead">Para los videos que muestran una duración falsa (como 0:04) o no dejan adelantar. Lo reordeno sin bajarle calidad y te lo devuelvo listo.</p>
+    <label class="btn primary">Elegir video<input type="file" id="f" accept="video/*,.mp4,.webm,.mov" hidden></label>
+    <div id="res" style="margin-top:14px"></div></div>`;
+  $('#back').onclick = () => go('#/');
+  $('#f').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const ov = overlay('Reparando…', 'Lo hago aquí mismo, sin subir nada.');
+    try {
+      const { file, info } = await repairVideo(f, (p) => ov.progress(p));
+      ov.close();
+      $('#res').innerHTML = `<div class="check">✓ Listo: ahora dura ${fmtTime(info.duration)} y pesa ${fmtSize(file.size)}.</div><div class="row" style="margin-top:10px"><button class="btn primary" id="sv">Guardar o compartir</button></div>`;
+      $('#sv').onclick = () => shareOrDownload(file);
+    } catch (err) { ov.close(); toast('No pude repararlo: ' + (err.message || err), 6000); }
+  };
+}
+
+// ---------------- arranque ----------------
+(async () => {
+  await loadSettings();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  route();
+  capabilities().then((c) => { window.__caps = c; });
+  window.__voiceModel = modelInfo;
+  window.__dbg = { compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+})();

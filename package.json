@@ -1,0 +1,24 @@
+{
+  "name": "teleprompter",
+  "version": "1.0.0",
+  "description": "Teleprompter de discursos",
+  "scripts": {
+    "build": "node build.mjs --prod",
+    "dev": "node build.mjs"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@mediabunny/aac-encoder": "^1.66.8",
+    "@mediapipe/tasks-vision": "^1.5.0",
+    "esbuild": "^0.28.2",
+    "mediabunny": "^1.66.8",
+    "vosk-browser": "^0.0.8"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "@sparticuz/chromium": "^158.0.1",
+    "puppeteer-core": "^26.3.0"
+  },
+  "type": "module",
+  "private": true
+}
