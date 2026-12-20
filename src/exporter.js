@@ -63,7 +63,6 @@ export async function finalizeTake(raw, finalName, { trim, onProgress, avShift =
     if (!trim) trim = { start: 0, end: info.duration };
     trim = { start: Math.max(trim.start, clean), end: trim.end };
   }
-  if (globalThis.__debugFinalize) console.log('finalize', JSON.stringify({ trim, clean }));
   if (trim && trim.end > trim.start + 0.5) opts.trim = trim;
   const out = await run(file, finalName, opts, onProgress);
   const info = await probe(out);
@@ -211,7 +210,8 @@ export async function cleanStart(file, { freeze = false } = {}) {
   ts.sort((a, b) => a - b);
   const first = ts[0] ?? 0;
   let start = first;
-  for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25 && ts[i] - first < 4.5) start = ts[i];
+  // un hueco solo cuenta al arrancar (primeros 1,5 s): uno suelto más adelante es un tropiezo y no vale cortar todo lo anterior
+  for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25 && ts[i - 1] - first < 1.5) start = ts[i];
   if (freeze) {
     // grabación con cuadros reales (sin repetir): al arrancar, la cámara da menos cuadros por segundo que después.
     // Solo cuenta si el arranque es claramente más lento que lo normal de ese mismo video (con poca luz todo va más lento).
@@ -251,7 +251,6 @@ export async function cleanStart(file, { freeze = false } = {}) {
       if (lastFreezeEnd != null && lastFreezeEnd - first < 4.5) start = Math.max(start, lastFreezeEnd);
     } catch (e) { /* si no se puede mirar, sigo solo con los huecos */ }
   }
-  if (globalThis.__debugFinalize) console.log('cleanStart', JSON.stringify({ first, start, n: ts.length, gaps: ts.slice(1).map((t, i) => +(t - ts[i]).toFixed(3)).filter((d) => d > 0.05).slice(0, 20) }));
   // nunca cortar tu voz: el inicio limpio queda antes de que empieces a hablar
   try {
     const on = await speechOnset(input, first + 6);
