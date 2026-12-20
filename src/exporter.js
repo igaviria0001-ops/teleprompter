@@ -63,6 +63,7 @@ export async function finalizeTake(raw, finalName, { trim, onProgress, avShift =
     if (!trim) trim = { start: 0, end: info.duration };
     trim = { start: Math.max(trim.start, clean), end: trim.end };
   }
+  if (globalThis.__debugFinalize) console.log('finalize', JSON.stringify({ trim, clean }));
   if (trim && trim.end > trim.start + 0.5) opts.trim = trim;
   const out = await run(file, finalName, opts, onProgress);
   const info = await probe(out);
@@ -206,37 +207,51 @@ export async function cleanStart(file, { freeze = false } = {}) {
   if (!vt) return 0;
   const sink = new EncodedPacketSink(vt);
   const ts = [];
-  for await (const p of sink.packets(undefined, undefined, { metadataOnly: true })) { ts.push(p.timestamp); if (p.timestamp > 6) break; }
+  for await (const p of sink.packets(undefined, undefined, { metadataOnly: true })) { ts.push(p.timestamp); if (p.timestamp > 9) break; }
   ts.sort((a, b) => a - b);
   const first = ts[0] ?? 0;
   let start = first;
   for (let i = 1; i < ts.length; i++) if (ts[i] - ts[i - 1] > 0.25 && ts[i] - first < 4.5) start = ts[i];
   if (freeze) {
-    // grabación con cuadros reales (sin repetir): al arrancar, la cámara da pocos cuadros por segundo
-    for (let i = Math.min(ts.length - 11, ts.findIndex((t) => t - first > 4.5) >>> 0); i >= 0; i--) {
-      if (ts[i] - first > 4.5) continue;
-      if ((ts[i + 10] - ts[i]) / 10 > 0.06) { start = Math.max(start, ts[i + 10]); break; }
+    // grabación con cuadros reales (sin repetir): al arrancar, la cámara da menos cuadros por segundo que después.
+    // Solo cuenta si el arranque es claramente más lento que lo normal de ese mismo video (con poca luz todo va más lento).
+    const late = []; for (let i = 1; i < ts.length; i++) if (ts[i] - first > 4.5) late.push(ts[i] - ts[i - 1]);
+    late.sort((a, b) => a - b);
+    const steady = late.length > 20 ? late[Math.floor(late.length / 2)] : null;
+    if (steady) {
+      const lim = Math.max(0.05, steady * 1.8);
+      let iEnd = ts.findIndex((t) => t - first > 4.5); if (iEnd < 0) iEnd = ts.length;
+      for (let i = Math.min(ts.length - 11, iEnd); i >= 0; i--) {
+        if ((ts[i + 10] - ts[i]) / 10 > lim) { start = Math.max(start, ts[i + 10]); break; }
+      }
     }
   }
   if (freeze) {
     try {
       const cs = new CanvasSink(vt, { width: 48, height: Math.max(2, Math.round((48 * vt.displayHeight) / vt.displayWidth / 2) * 2), fit: 'fill', poolSize: 2 });
       let prev = null; const dup = [], tt = [];
-      for await (const wc of cs.canvases(first, first + 5)) {
+      for await (const wc of cs.canvases(first, first + 9)) {
         const ctx = wc.canvas.getContext('2d'); const d = ctx.getImageData(0, 0, wc.canvas.width, wc.canvas.height).data;
         const g = new Float32Array(d.length / 4); for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
         if (prev) { let s2 = 0; for (let i = 0; i < g.length; i++) s2 += Math.abs(g[i] - prev[i]); s2 /= g.length; dup.push(s2 < 0.35 ? 1 : 0); tt.push(wc.timestamp); }
         prev = g;
       }
-      // la imagen va fluida desde el primer cuadro a partir del cual, en cada medio segundo, casi no hay cuadros repetidos
+      // la imagen va fluida desde el primer cuadro a partir del cual, en cada medio segundo, no hay muchos más
+      // cuadros repetidos que lo normal de este video (después de los primeros segundos)
       const win = 15; let lastFreezeEnd = null;
-      for (let i = dup.length - win; i >= 0; i--) {
+      const lateIdx = tt.findIndex((t) => t - first > 4.5);
+      let base = 0.15;
+      if (lateIdx > 0 && dup.length - lateIdx > 20) { let c = 0; for (let k = lateIdx; k < dup.length; k++) c += dup[k]; base = c / (dup.length - lateIdx); }
+      const thrDup = Math.max(0.34, base + 0.25);
+      const lastI = lateIdx > 0 ? Math.min(dup.length - win, lateIdx) : dup.length - win;
+      for (let i = lastI; i >= 0; i--) {
         let c = 0; for (let k = i; k < i + win; k++) c += dup[k];
-        if (c / win > 0.34) { lastFreezeEnd = tt[Math.min(tt.length - 1, i + win)]; break; }
+        if (c / win > thrDup) { lastFreezeEnd = tt[Math.min(tt.length - 1, i + win)]; break; }
       }
       if (lastFreezeEnd != null && lastFreezeEnd - first < 4.5) start = Math.max(start, lastFreezeEnd);
     } catch (e) { /* si no se puede mirar, sigo solo con los huecos */ }
   }
+  if (globalThis.__debugFinalize) console.log('cleanStart', JSON.stringify({ first, start, n: ts.length, gaps: ts.slice(1).map((t, i) => +(t - ts[i]).toFixed(3)).filter((d) => d > 0.05).slice(0, 20) }));
   // nunca cortar tu voz: el inicio limpio queda antes de que empieces a hablar
   try {
     const on = await speechOnset(input, first + 6);
