@@ -1,5 +1,6 @@
 // Pantalla del teleprompter: dibuja el texto, lo mueve con suavidad y combina los modos de ritmo.
 import { posAtTime, timeAtPos } from './align.js';
+import { lineTempos } from './karaoke.js';
 
 // Modos: 'voz' (sigue tu lectura), 'ritmo' (marcas y velocidad), 'mapa' (ritmo aprendido o de la guía),
 // 'guia' (al tiempo exacto del audio de guía), 'manual'.
@@ -27,7 +28,7 @@ export class Prompter {
     this.spans = [];
     for (const w of this.words) {
       if (!para || w.para !== para._i) { para = document.createElement('p'); para._i = w.para; col.appendChild(para); }
-      const s = document.createElement('span'); s.className = 'w'; s.textContent = w.text;
+      const s = document.createElement('span'); s.className = 'w'; s.textContent = w.text; s.dataset.t = w.text;
       if (w.marks.length) { const m = document.createElement('i'); m.className = 'mk'; m.textContent = w.marks.map((x) => (x === '//' ? '/' : '·')).join(''); s.appendChild(m); }
       para.appendChild(s); para.appendChild(document.createTextNode(' '));
       if (w.lineBreak) para.appendChild(document.createElement('br'));
@@ -35,6 +36,7 @@ export class Prompter {
     }
     const end = document.createElement('div'); end.className = 'end'; end.textContent = 'Fin'; col.appendChild(end);
     this.col = col; this.root.appendChild(col);
+    const kc = document.createElement('div'); kc.className = 'kcount'; kc.innerHTML = '<b></b><span></span>'; this.root.appendChild(kc); this.kc = kc;
     this.layout();
   }
 
@@ -148,6 +150,41 @@ export class Prompter {
     return s;
   }
 
+  // Karaoke: fin de cada palabra (para no estirarla sobre los silencios) y velocidad de cada verso.
+  setKaraoke(start, end) {
+    this.karEnd = end && end.length === this.words.length ? Float64Array.from(end) : null;
+    this.col.querySelectorAll('.tempo').forEach((x) => x.remove());
+    if (!start) return;
+    for (const l of lineTempos(this.words, start, this.karEnd)) {
+      if (!l.tag) continue;
+      const i = document.createElement('i'); i.className = 'tempo ' + (l.tag === 'rápido' ? 'fast' : 'slow'); i.textContent = l.tag;
+      const s0 = this.spans[l.first]; s0.parentNode.insertBefore(i, s0);
+    }
+    this.tempoOf = new Array(this.words.length).fill('');
+    for (const l of lineTempos(this.words, start, this.karEnd)) for (let k = l.first; k <= l.last; k++) this.tempoOf[k] = l.tag;
+    requestAnimationFrame(() => this.layout());
+  }
+  // posición de karaoke: dentro de la palabra mientras suena; en el silencio que sigue, ya en la próxima
+  karaokePos(t) {
+    const S = this.ref, E = this.karEnd, W = this.words.length;
+    if (!E) return posAtTime(S, t);
+    if (t <= S[0]) return 0;
+    let lo = 0, hi = W; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (S[m] <= t) lo = m; else hi = m; }
+    if (lo >= W) return W;
+    const e = E[lo]; if (t >= e) return Math.min(W, lo + 1);
+    return lo + Math.min(0.999, (t - S[lo]) / Math.max(0.05, e - S[lo]));
+  }
+  // cuenta atrás antes de que vuelva la letra (intro o silencio de más de 1,5 s)
+  karaokeCue(t) {
+    const S = this.ref, E = this.karEnd, W = this.words.length;
+    let nx = 0; while (nx < W && S[nx] <= t) nx++;
+    if (nx >= W) return null;
+    const prevEnd = nx > 0 ? (E ? E[nx - 1] : S[nx - 1] + 0.3) : 0;
+    const gap = S[nx] - prevEnd, left = S[nx] - t;
+    if (t < prevEnd || gap < 1.5 || left > 6) return null;
+    return { left, gap, intro: nx === 0, next: nx };
+  }
+
   // Tiempo de la guía en que empieza la letra (lo de antes es intro, música o ruido)
   lyricStart() { const g = this.guideMap; return g && g.length ? g[0] : 0; }
   // Tiempo de la guía que corresponde a la palabra donde vas
@@ -198,8 +235,9 @@ export class Prompter {
         if (vad && speaking && this.everSpoke && this.waitSince && now - this.waitSince > 400) this.waiting = false;
       } else if (this.mode === 'guia' && this.guide) {
         const gt = this.guide.time; this.t = gt;
-        const ls = this.lyricStart();
-        status = gt < ls - 0.15 ? 'La letra empieza en ' + Math.ceil(ls - gt) + ' s' : 'Siguiendo la guía';
+        const cue = this.karaokeCue(gt);
+        if (cue) status = (cue.intro ? 'Intro: la letra empieza en ' : 'Silencio: la letra vuelve en ') + Math.ceil(cue.left) + ' s';
+        else { const tg = this.tempoOf && this.tempoOf[Math.min(this.words.length - 1, Math.floor(this.p))]; status = tg === 'rápido' ? 'Karaoke · parte rápida' : tg === 'lento' ? 'Karaoke · parte lenta' : 'Karaoke'; }
       } else if (this.mode === 'manual') {
         status = 'Manual';
       } else if (this.mode === 'voz') {
@@ -252,7 +290,8 @@ export class Prompter {
     if (this.dragging) status = 'Moviendo';
     const maxT = ref[W];
     if (this.t > maxT) this.t = maxT;
-    if (!this.dragging) this.p = posAtTime(ref, this.t);
+    if (!this.dragging) this.p = this.mode === 'guia' && this.karEnd ? this.karaokePos(this.t) : posAtTime(ref, this.t);
+    this.karaokeFrame();
     // marcas de espera
     const i = Math.floor(this.p);
     if (this.running && i !== this.lastIdx) {
@@ -275,6 +314,26 @@ export class Prompter {
     this.col.style.transform = `translate3d(0, ${(cueY - this.shownY).toFixed(1)}px, 0)`;
     if (status !== this.status) { this.status = status; this.onStatus(status); }
     this.onProgress(this.p / W, Math.max(0, maxT - this.t) / Math.max(0.3, (this.mode === 'voz' ? this.adaptRate : 1) * this.speedMul));
+  }
+
+  // relleno de la palabra que suena y cuenta atrás
+  karaokeFrame() {
+    const on = this.mode === 'guia' && !!this.guide;
+    this.root.classList.toggle('kar', on);
+    const cue = on && this.running ? this.karaokeCue(this.t) : null;
+    if (on) {
+      const i = Math.floor(this.p), s = this.spans[i];
+      if (s) { const S = this.ref, E = this.karEnd; const e = E ? E[i] : S[i + 1]; const f = this.t <= S[i] ? 0 : Math.min(1, (this.t - S[i]) / Math.max(0.05, e - S[i])); s.style.setProperty('--f', f.toFixed(3)); }
+      if (this.lastFillI != null && this.lastFillI !== i && this.spans[this.lastFillI]) this.spans[this.lastFillI].style.removeProperty('--f');
+      this.lastFillI = i;
+    }
+    if (cue) {
+      const n = Math.ceil(cue.left);
+      this.kc.classList.add('on'); this.kc.classList.toggle('go', cue.left <= 1);
+      this.kc.style.setProperty('--k', Math.max(0, Math.min(1, cue.left / Math.min(cue.gap, 6))).toFixed(3));
+      this.kc.firstChild.textContent = String(n);
+      this.kc.lastChild.textContent = cue.left <= 1 ? '¡Entra!' : cue.intro ? 'Empieza la letra' : 'Vuelve la letra';
+    } else this.kc.classList.remove('on');
   }
 
   highlight(i) {

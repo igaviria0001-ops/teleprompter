@@ -2,11 +2,12 @@
 import { parseScript, buildPlan, cleanPastedText, detectLang, fmtTime, wordCount, MARK_HELP, grammarFor } from './script.js';
 import { mapFromRun } from './align.js';
 import { Prompter } from './prompter.js';
-import { MicGraph } from './audio.js';
+import { MicGraph, syllableNuclei, vocalOnset, speechSegments } from './audio.js';
+import { karaokeTimes, lineTempos } from './karaoke.js';
 import { Recorder, capabilities, QUALITY } from './recorder.js';
 import { finalizeTake, repairVideo, compressToSize, exportPreset, splitParts, audioOnly, shareOrDownload, fmtSize, probe, audioEnvelope, shiftAudio, cleanStart } from './exporter.js';
 import { idb, uid, getFile, removeFile, persist, storageEstimate, canWritable, newFile } from './storage.js';
-import { GuidePlayer, analyzeGuide, audioOnlyBlob, rebuildGuideMap } from './guide.js';
+import { GuidePlayer, analyzeGuide, audioOnlyBlob, rebuildGuideMap, decodeTo16k } from './guide.js';
 import { getModel, LiveRecognizer, modelAvailable, modelInfo } from './voice.js';
 import { LiveMatcher } from './align.js';
 import { states as permStates, request as permRequest, guideSteps, systemSteps, watch as permWatch } from './perms.js';
@@ -49,7 +50,7 @@ const ICON = {
 const DEFAULTS = {
   fontSize: 44, colWidth: 74, lineHeight: 1.35, cuePos: 20, mirrorX: false, mirrorY: false, align: 'left',
   wpm: 140, pauseOnSilence: true, mode: 'voz', showCamera: true, quality: 'equilibrada', countdown: 3, facing: 'user',
-  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true, avShift: -0.08, guideSkipIntro: false,
+  guideVolume: 0.9, guideMix: false, guideFollow: true, audioMode: 'voz', autoTrim: true, cleanHud: true, gazeCalib: true, avShift: -0.08, guideSkipIntro: false, guideMode: 'guia',
 };
 let settings = { ...DEFAULTS };
 async function loadSettings() {
@@ -405,13 +406,14 @@ async function viewEditor(id) {
         <button class="btn small primary" id="galign">${gm ? 'Volver a sacar los tiempos' : 'Sacar los tiempos de la letra'}</button>
         ${gm ? '<button class="btn small" id="gkaraoke">Escuchar con la letra</button>' : ''}
       </div>
-      ${gm && gm.unitTimes ? lyricStartBox(gm) : gm ? '<p class="small muted">Vuelve a sacar los tiempos para poder ajustar dónde empieza la letra.</p>' : ''}`;
+      ${gm && gm.unitTimes ? lyricStartBox(gm) : ''}${gm && !gm.karaoke ? '<p class="small muted">Vuelve a sacar los tiempos para el karaoke nuevo: tiempos por sílaba, cuenta atrás y partes rápidas o lentas.</p>' : ''}`;
     const st = $('#gstate');
     if (gm) {
       const pct = Math.round(gm.coverage * 100);
       st.innerHTML = gm.method === 'voz'
-        ? `<span class="${pct >= 70 ? 'ok' : 'warn'}">Tiempos listos: reconocí el ${pct}% de las palabras</span> y el resto lo estimé por sílabas. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
-        : `<span class="warn">Tiempos estimados por pausas y sílabas</span> (el reconocedor de voz no estaba disponible). Duración ${fmtTime(gm.duration)}.`;
+        ? `<span class="${pct >= 70 ? 'ok' : 'warn'}">Tiempos listos: reconocí el ${pct}% de las palabras</span>${gm.karaoke ? ' y emparejé cada sílaba con el audio' : ' y el resto lo estimé por sílabas'}. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
+        : gm.karaoke ? `<span class="ok">Tiempos listos: emparejé cada sílaba de la letra con el audio</span>. Duración ${fmtTime(gm.duration)}.${s.guideStale ? ' <span class="warn">Cambiaste el texto; vuelve a sacar los tiempos.</span>' : ''}`
+        : `<span class="warn">Tiempos estimados por pausas y sílabas</span>. Duración ${fmtTime(gm.duration)}.`;
     } else st.innerHTML = '<span class="muted">Aún no tiene tiempos. Asegúrate de que la letra de arriba sea la del audio.</span>';
     $('#gdel').onclick = async () => { await idb.del('blobs', 'guide-' + s.id); s.guide = null; delete s.guideMap; await saveScript(s); renderGuide(); };
     $('#galign').onclick = async () => {
@@ -424,11 +426,11 @@ async function viewEditor(id) {
       try {
         const res = await analyzeGuide(b, parsed, (msg, p) => { st.textContent = msg; prog.firstElementChild.style.width = Math.round(p * 100) + '%'; });
         s.guideMap = res; s.guideStale = false; await saveScript(s);
-        toast(res.method === 'voz' ? `Listo: reconocí el ${Math.round(res.coverage * 100)}% de tu letra` : 'Listo: tiempos estimados por pausas');
+        toast(res.karaoke ? 'Listo: cada sílaba quedó con su tiempo' : res.method === 'voz' ? `Listo: reconocí el ${Math.round(res.coverage * 100)}% de tu letra` : 'Listo: tiempos estimados por pausas');
       } catch (err) { console.error(err); toast('No pude analizar la guía: ' + (err.message || err)); }
       renderGuide(b);
     };
-    const k = $('#gkaraoke'); if (k) k.onclick = async () => { await persistNow(); settings.mode = 'guia'; saveSettings(); go('#/prompter/' + s.id); };
+    const k = $('#gkaraoke'); if (k) k.onclick = async () => { await persistNow(); settings.guideMode = 'guia'; saveSettings(); go('#/prompter/' + s.id); };
     // inicio de la letra: ajustar, escuchar y marcar al oído
     if (gm && gm.unitTimes) {
       const setStart = async (t) => {
@@ -476,10 +478,10 @@ function insertAt(ta, str) {
 
 // ---------------- teleprompter ----------------
 const MODES = [
-  { id: 'voz', label: 'Voz', help: 'Sigue tu lectura y te espera en pausas e improvisaciones' },
+  { id: 'voz', label: 'Voz', help: 'Sigue tu lectura y te espera en pausas e improvisaciones (con guía: la guía te sigue)' },
   { id: 'ritmo', label: 'Ritmo', help: 'Velocidad fija con tus marcas' },
   { id: 'mapa', label: 'Aprendido', help: 'El ritmo de tu último ensayo o de la guía' },
-  { id: 'guia', label: 'Guía', help: 'Al tiempo exacto del audio de guía' },
+  { id: 'guia', label: 'Karaoke', help: 'La letra corre sola al ritmo exacto del audio de guía, palabra por palabra' },
   { id: 'manual', label: 'Manual', help: 'Solo se mueve cuando tú lo mueves' },
 ];
 
@@ -489,11 +491,14 @@ async function viewPrompter(id, recordMode) {
   const parsed = parseScript(s.text, s.lang);
   const plan = buildPlan(parsed, settings.wpm);
   const guideBlob = s.guide ? await idb.get('blobs', 'guide-' + s.id).catch(() => null) : null;
-  const guideMap = s.guideMap && !s.guideStale && s.guideMap.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.guideMap.start) } : null;
+  const guideMap = s.guideMap && !s.guideStale && s.guideMap.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.guideMap.start), end: s.guideMap.end && s.guideMap.end.length === parsed.words.length ? Float64Array.from(s.guideMap.end) : null } : null;
   const learnedMap = s.learned && s.learned.start.length === parsed.words.length + 1 ? { start: Float64Array.from(s.learned.start) } : null;
   let refMap = learnedMap || guideMap;
-  if (settings.mode === 'guia' && !(guideBlob && guideMap)) settings.mode = 'voz';
-  if (settings.mode === 'mapa' && !refMap) settings.mode = 'voz';
+  // con audio de guía listo, el modo se recuerda aparte (por defecto karaoke); sin guía, el de siempre
+  const MK = guideBlob && guideMap ? 'guideMode' : 'mode';
+  if (!settings[MK]) settings[MK] = MK === 'guideMode' ? 'guia' : 'voz';
+  if (settings[MK] === 'guia' && !(guideBlob && guideMap)) settings[MK] = 'voz';
+  if (settings[MK] === 'mapa' && !refMap) settings[MK] = 'voz';
 
   app.innerHTML = `
   <div class="stage ${settings.showCamera ? '' : 'nocam'}" id="stage">
@@ -520,10 +525,10 @@ async function viewPrompter(id, recordMode) {
     <div class="sheet" id="sheet"></div>
   </div>`;
   const stage = $('#stage'), vp = $('#vp'), statusEl = $('#status'), cam = $('#cam');
-  const P = new Prompter(vp, parsed, { plan, map: settings.mode === 'guia' ? guideMap : refMap, settings });
+  const P = new Prompter(vp, parsed, { plan, map: settings[MK] === 'guia' ? guideMap : refMap, settings });
   window.__P = P;
   P.applySettings(settings);
-  P.setMode(settings.mode);
+  P.setMode(settings[MK]);
   P.speedMul = 1;
 
   // ----- audio, cámara, voz -----
@@ -565,6 +570,7 @@ async function viewPrompter(id, recordMode) {
     await guide.load(guideBlob);
     guide.setVolume(settings.guideVolume);
     P.guide = guide; P.guideFollow = settings.guideFollow; P.guideMap = guideMap ? guideMap.start : null;
+    if (guideMap) P.setKaraoke(guideMap.start, guideMap.end);
   }
 
   async function startVoice() {
@@ -662,9 +668,9 @@ async function viewPrompter(id, recordMode) {
       $$('[data-mode]', sheet).forEach((b) => b.onclick = async () => {
         if (b.disabled) return;
         const wasRunning = P.running; P.pause();
-        settings.mode = b.dataset.mode; saveSettings();
-        if (settings.mode === 'mapa' || settings.mode === 'guia' || settings.mode === 'voz') P.opts.map = settings.mode === 'guia' ? (guideMap || refMap) : refMap;
-        P.setMode(settings.mode); refreshMode(); closeSheet();
+        settings[MK] = b.dataset.mode; saveSettings();
+        if (settings[MK] === 'mapa' || settings[MK] === 'guia' || settings[MK] === 'voz') P.opts.map = settings[MK] === 'guia' ? (guideMap || refMap) : refMap;
+        P.setMode(settings[MK]); refreshMode(); closeSheet();
         if (wasRunning) { await ensureForMode(); P.start(); }
         refreshPlay();
       });
@@ -1155,5 +1161,5 @@ async function viewRepair() {
   route();
   capabilities().then((c) => { window.__caps = c; });
   window.__voiceModel = modelInfo;
-  window.__dbg = { cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
+  window.__dbg = { decodeTo16k, syllableNuclei, vocalOnset, speechSegments, karaokeTimes, lineTempos, rebuildGuideMap, cleanStart, __lmForTest, previewFrames, scaleMeasure, LiveMatcher, lagFromSeries, pickDonorFromVideo, measureSync, audioEnvelope, getModel, analyzeVideo, compressToSize, splitParts, analyzeGuide, parseScript, probe, exportPreset, renderCorrected, planCorrection, GazeRenderer };
 })();

@@ -148,3 +148,95 @@ export function vocalOnset(pcm, sampleRate = 16000, segments = null) {
   }
   return segments && segments[0] ? segments[0].start : 0;
 }
+
+// Núcleos de sílaba (vocales) en un audio completo, en cualquier idioma: picos de energía en la banda de la voz
+// que además suenan "afinados" (periódicos), como las vocales, y no como golpes de batería o ruido.
+// Devuelve [{t, on, gap}]: t = centro de la vocal, on = dónde empieza esa sílaba, gap = silencio antes (s).
+export function syllableNuclei(pcm, sampleRate = 16000) {
+  const hop = Math.round(sampleRate * 0.01);
+  const n = Math.floor(pcm.length / hop);
+  if (n < 20) return [];
+  const aLo = Math.exp(-2 * Math.PI * 300 / sampleRate), aHi = Math.exp(-2 * Math.PI * 3000 / sampleRate);
+  let lo = 0, hi = 0; const E = new Float32Array(n); const band = new Float32Array(pcm.length);
+  for (let f = 0; f < n; f++) {
+    let acc = 0; const o = f * hop;
+    for (let i = 0; i < hop; i++) { const x = pcm[o + i]; hi = aHi * hi + (1 - aHi) * x; lo = aLo * lo + (1 - aLo) * x; const b = hi - lo; band[o + i] = b; acc += b * b; }
+    E[f] = 10 * Math.log10(acc / hop + 1e-10);
+  }
+  // suavizado de ~50 ms
+  const S = new Float32Array(n);
+  for (let f = 0; f < n; f++) { let a = 0, c = 0; for (let k = Math.max(0, f - 2); k <= Math.min(n - 1, f + 2); k++) { a += E[k]; c++; } S[f] = a / c; }
+  const sorted = Float32Array.from(S).sort();
+  const floor = sorted[Math.floor(n * 0.1)], top = sorted[Math.floor(n * 0.98)];
+  const thr = floor + (top - floor) * 0.3; // por encima del ruido de fondo
+  // periodicidad (voz cantada o hablada): autocorrelación normalizada entre 70 y 500 Hz, en 40 ms
+  const periodic = (f) => {
+    const c = f * hop, L = Math.round(sampleRate * 0.04); const a0 = Math.max(0, c - (L >> 1));
+    if (a0 + L + Math.round(sampleRate / 70) >= pcm.length) return 0;
+    let e0 = 0; for (let i = 0; i < L; i++) e0 += pcm[a0 + i] ** 2;
+    if (e0 <= 1e-9) return 0;
+    let best = 0;
+    for (let lag = Math.round(sampleRate / 500); lag <= Math.round(sampleRate / 70); lag += 1) {
+      let x = 0, e1 = 0; for (let i = 0; i < L; i += 2) { x += pcm[a0 + i] * pcm[a0 + i + lag]; e1 += pcm[a0 + i + lag] ** 2; }
+      const r = x / Math.sqrt((e0 / 2) * e1 + 1e-12); if (r > best) best = r;
+    }
+    return best;
+  };
+  // picos con al menos 2 dB de bajada a cada lado (antes del siguiente pico) y 80 ms de separación
+  const peaks = [];
+  for (let f = 1; f < n - 1; f++) {
+    if (!(S[f] >= S[f - 1] && S[f] > S[f + 1] && S[f] > thr)) continue;
+    let l = f, minL = S[f]; while (l > 0 && f - l < 30 && S[l - 1] <= S[f]) { l--; if (S[l] < minL) minL = S[l]; }
+    let r = f, minR = S[f]; while (r < n - 1 && r - f < 30 && S[r + 1] <= S[f]) { r++; if (S[r] < minR) minR = S[r]; }
+    if (S[f] - Math.max(minL, minR) < 2 && S[f] - minL < 4) continue;
+    if (peaks.length && f - peaks[peaks.length - 1] < 8) { if (S[f] > S[peaks[peaks.length - 1]]) peaks[peaks.length - 1] = f; continue; }
+    peaks.push(f);
+  }
+  // dos picos sin un valle claro entre ellos (vibrato, vocal larga) son la misma sílaba: me quedo con el más alto
+  const merged = [];
+  for (const f of peaks) {
+    const p = merged[merged.length - 1];
+    if (p != null) { let v = Infinity; for (let g = p; g <= f; g++) if (S[g] < v) v = S[g]; if (Math.min(S[p], S[f]) - v < 3) { if (S[f] > S[p]) merged[merged.length - 1] = f; continue; } }
+    merged.push(f);
+  }
+  peaks.length = 0; peaks.push(...merged);
+  const out = [];
+  let prevEnd = 0;
+  for (let k = 0; k < peaks.length; k++) {
+    const f = peaks[k];
+    if (periodic(f) < 0.45) continue; // golpe, consonante o ruido
+    // comienzo de la sílaba: el valle antes del pico (o donde el sonido sube del ruido)
+    let on = f; const back = out.length ? Math.round(out[out.length - 1].t * 100) : 0;
+    let vmin = S[f], vAt = f;
+    for (let g = f; g > Math.max(back, f - 25); g--) { if (S[g] < vmin) { vmin = S[g]; vAt = g; } if (S[g] < thr - 3) { vAt = g; break; } }
+    on = vAt;
+    // silencio antes: tiempo bajo el umbral entre la sílaba anterior y esta
+    let quiet = 0; for (let g = Math.max(back, f - 300); g < f; g++) if (S[g] < thr) quiet++;
+    out.push({ t: f * 0.01, on: on * 0.01, gap: out.length ? quiet * 0.01 : 9 });
+    prevEnd = f;
+  }
+  void prevEnd;
+  // "color" de cada vocal (qué vocal suena): una misma vocal en dos notas seguidas es una sola sílaba cantada (melisma)
+  const desc = (t) => {
+    const c = Math.round(t * sampleRate), L = 512, a0 = Math.max(0, Math.min(pcm.length - L, c - L / 2)); const v = [];
+    for (let fq = 250; fq <= 3500; fq += 250) {
+      let re = 0, im = 0; const w = (2 * Math.PI * fq) / sampleRate;
+      for (let i = 0; i < L; i++) { const h = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (L - 1)); const x = pcm[a0 + i] * h; re += x * Math.cos(w * i); im -= x * Math.sin(w * i); }
+      v.push(Math.log(re * re + im * im + 1e-9));
+    }
+    const m = v.reduce((a, b) => a + b, 0) / v.length; return v.map((x) => x - m);
+  };
+  let pd = null;
+  for (const x of out) {
+    const d = desc(x.t);
+    if (pd && x.gap < 0.3) { let ab = 0, aa = 0, bb = 0; for (let i = 0; i < d.length; i++) { ab += d[i] * pd[i]; aa += d[i] * d[i]; bb += pd[i] * pd[i]; } x.sim = Math.max(0, ab / Math.sqrt(aa * bb + 1e-9)); } else x.sim = 0;
+    pd = d;
+  }
+  // final de cada sílaba (para saber cuándo termina una palabra antes de un silencio)
+  for (let k = 0; k < out.length; k++) {
+    let f = Math.round(out[k].t * 100); const lim = k + 1 < out.length ? Math.round(out[k + 1].on * 100) : n - 1;
+    while (f < lim && S[f] > thr - 2) f++;
+    out[k].end = f * 0.01;
+  }
+  return out;
+}

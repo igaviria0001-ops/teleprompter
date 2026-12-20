@@ -1,6 +1,7 @@
 // Audio de guía: importar cualquier archivo con sonido, escucharlo sin grabarlo y sacar los tiempos de la letra.
 import { Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, BufferTarget, AudioBufferSink } from 'mediabunny';
-import { speechSegments, vocalOnset } from './audio.js';
+import { speechSegments, vocalOnset, syllableNuclei } from './audio.js';
+import { karaokeTimes } from './karaoke.js';
 import { alignOffline, buildTimeMap } from './align.js';
 import { grammarFor } from './script.js';
 import { getModel, recognizeOffline, modelAvailable } from './voice.js';
@@ -14,8 +15,9 @@ export async function decodeTo16k(file, onProgress = () => {}) {
     if (!track) throw new Error('El archivo no tiene sonido.');
     const dur = await input.computeDuration();
     const sink = new AudioBufferSink(track);
-    const parts = []; let total = 0; let carry = 0;
+    const parts = []; let total = 0; let carry = 0; let t0 = null;
     for await (const wb of sink.buffers()) {
+      if (t0 == null) t0 = wb.timestamp; // el primer bloque puede empezar antes de 0 (relleno del códec) o después
       const b = wb.buffer; const sr = b.sampleRate; const ch = b.numberOfChannels; const len = b.length;
       const ratio = sr / 16000;
       const outLen = Math.floor((len - carry) / ratio);
@@ -31,8 +33,12 @@ export async function decodeTo16k(file, onProgress = () => {}) {
       parts.push(out); total += out.length;
       onProgress(Math.min(0.99, (wb.timestamp + wb.duration) / (dur || 1)));
     }
-    const pcm = new Float32Array(total); let o = 0; for (const p of parts) { pcm.set(p, o); o += p.length; }
-    return pcm;
+    const all = new Float32Array(total); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+    // alinear con el reloj del reproductor: el segundo 0 del archivo es el segundo 0 del análisis
+    const shift = Math.round((t0 || 0) * 16000);
+    if (shift < 0) return all.subarray(Math.min(all.length, -shift));
+    if (shift > 0) { const pcm = new Float32Array(all.length + shift); pcm.set(all, shift); return pcm; }
+    return all;
   } catch (e) {
     if (/no tiene sonido/.test(e.message)) throw e;
     // Respaldo: decodificador del navegador
@@ -84,13 +90,19 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
     const first = parsed.units.findIndex((u, k) => unitTimes[k] && unitTimes[k].matched);
     if (first < 0) method = 'silabas';
   }
-  const map0 = buildTimeMap(parsed, unitTimes, segments, duration, method === 'voz' ? {} : { lyricStart: (detectedStart = vocalOnset(pcm, 16000, segments)) });
-  const map = map0;
+  if (method !== 'voz') detectedStart = vocalOnset(pcm, 16000, segments);
+  const map0 = buildTimeMap(parsed, unitTimes, segments, duration, method === 'voz' ? {} : { lyricStart: detectedStart });
+  // karaoke: cada sílaba con una vocal real del audio (rápido donde se canta rápido, lento donde se alarga)
+  onStatus('Midiendo cada sílaba del audio…', 0.97);
+  const nuclei = syllableNuclei(pcm, 16000);
+  const kar = karaokeFrom(parsed, unitTimes, nuclei, { lyricStart: method === 'voz' ? null : detectedStart, duration });
+  const map = kar || { start: map0.start };
   const matchedWords = new Set(); parsed.units.forEach((u, k) => { if (unitTimes[k] && unitTimes[k].matched) matchedWords.add(u.wi); });
   const coverage = parsed.words.length ? matchedWords.size / parsed.words.length : 0;
   onStatus('Listo', 1);
   return {
-    start: Array.from(map.start), confidence: Array.from(map.confidence), duration, method, coverage,
+    start: Array.from(map.start, r3), end: map.end ? Array.from(map.end, r3) : null, confidence: Array.from(map0.confidence), duration, method, coverage,
+    nuclei: nuclei.map((x) => [r2(x.t), r2(x.on), r2(Math.min(9, x.gap)), r2(x.end)]), karaoke: !!kar, sylMatch: kar ? +kar.matched.toFixed(2) : 0,
     segments, recognizedCount: recognized.length,
     unitTimes: unitTimes.map((u) => (u && u.matched ? { t: +u.t.toFixed(3), matched: true, sim: u.sim } : { matched: false })),
     lyricStart: map.start[0], autoStart: map.start[0], detectedStart,
@@ -99,8 +111,21 @@ export async function analyzeGuide(file, parsed, onStatus = () => {}) {
 
 // Vuelve a calcular los tiempos con un inicio de la letra elegido a mano (sin volver a escuchar el audio).
 export function rebuildGuideMap(parsed, gm, lyricStart) {
-  const map = buildTimeMap(parsed, gm.unitTimes || [], gm.segments || [], gm.duration, { lyricStart });
-  return { ...gm, start: Array.from(map.start), confidence: Array.from(map.confidence), lyricStart };
+  const map0 = buildTimeMap(parsed, gm.unitTimes || [], gm.segments || [], gm.duration, { lyricStart });
+  const nuclei = (gm.nuclei || []).map(([t, on, gap, end]) => ({ t, on, gap, end }));
+  const kar = nuclei.length ? karaokeFrom(parsed, gm.unitTimes || [], nuclei, { lyricStart, duration: gm.duration, forceStart: true }) : null;
+  const map = kar || map0;
+  return { ...gm, start: Array.from(map.start, r3), end: kar ? Array.from(kar.end, r3) : null, confidence: Array.from(map0.confidence), lyricStart, karaoke: !!kar };
+}
+
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+// Anclas seguras del reconocedor + emparejamiento de sílabas con las vocales del audio.
+function karaokeFrom(parsed, unitTimes, nuclei, { lyricStart, duration, forceStart = false }) {
+  const anchors = new Map();
+  parsed.units.forEach((u, k) => { const r = unitTimes[k]; if (r && r.matched && (r.sim ?? 1) >= 0.75 && !anchors.has(u.wi) && (lyricStart == null || r.t >= lyricStart - 0.05)) anchors.set(u.wi, r.t); });
+  try { return karaokeTimes(parsed.words, nuclei, { anchors, lyricStart, duration, forceStart }); } catch (e) { console.warn('karaoke', e); return null; }
 }
 
 // Reproductor de la guía: suena por la salida del equipo; solo entra al video si se pide.
