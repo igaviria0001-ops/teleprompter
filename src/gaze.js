@@ -31,7 +31,7 @@ function nextTs(lm, t) { const last = tsState.get(lm) ?? -1; const ts = Math.max
 // Busca la cara cuadro por cuadro con el método que funcione en este equipo.
 // En algunos celulares el detector con GPU no lee bien los cuadros del video y no encuentra nada:
 // entonces pruebo pasándole la imagen como píxeles y, si tampoco, con el procesador (CPU).
-export async function detectFrames(file, { longSide = 720, maxSec = Infinity, onProgress = () => {} } = {}) {
+export async function detectFrames(file, { longSide = 720, maxSec = Infinity, onProgress = () => {}, timestamps = null, onFrame = null, onReset = null } = {}) {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const track = await input.getPrimaryVideoTrack();
   const dur = await input.computeDuration();
@@ -45,11 +45,16 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
     if (mode.fresh) { try { (await lmCache.GPU)?.close?.(); } catch (e) { /* nada */ } delete lmCache.GPU; } // detector nuevo, por si el anterior quedó trabado
     let lm; try { lm = await loadLandmarker(mode.d); } catch (e) { continue; }
     const frames = []; let found = 0, tried = 0, retry = false;
+    if (onReset && mi > 0) onReset();
     let lastT = -Infinity, fails = 0, decHw = 'no-preference';
+    // cada pasada lleva su propio reloj para el detector (siempre 1 ms por ms de video), aunque el detector se haya usado antes
+    const tBase = ((tsState.get(lm) ?? -1) + 1000) / 1000;
     for (;;) {
     const sink = new CanvasSink(track, { width: aw, height: ah, fit: 'fill', poolSize: 2, decoderOptions: { hardwareAcceleration: decHw } });
     try {
-    for await (const wc of sink.canvases(Number.isFinite(lastT) ? lastT : undefined, end)) {
+    const iter = timestamps ? sink.canvasesAtTimestamps(timestamps.filter((t) => t > lastT + 1e-4 && t <= end)) : sink.canvases(Number.isFinite(lastT) ? lastT : undefined, end);
+    for await (const wc of iter) {
+      if (!wc) continue;
       checkCancel();
       if (wc.timestamp <= lastT + 1e-4) continue;
       lastT = wc.timestamp;
@@ -58,12 +63,13 @@ export async function detectFrames(file, { longSide = 720, maxSec = Infinity, on
         let src = wc.canvas;
         if (mode.px) src = wc.canvas.getContext('2d').getImageData(0, 0, aw, ah);
         let r;
-        try { r = lm.detectForVideo(src, nextTs(lm, wc.timestamp)); }
+        try { r = lm.detectForVideo(src, nextTs(lm, tBase + wc.timestamp)); }
         catch (e) { // la marca de tiempo quedó por detrás de un uso anterior del detector: la adelanto y reintento
           tsState.set(lm, Math.max(tsState.get(lm) ?? 0, Date.now())); r = lm.detectForVideo(src, nextTs(lm, 0)); }
         m = measure(r, aw, ah);
       } catch (e) { m = null; }
-      frames.push({ t: wc.timestamp, m }); tried++; if (m) found++;
+      const fr = { t: wc.timestamp, m }; frames.push(fr); tried++; if (m) found++;
+      if (onFrame) onFrame(fr);
       onProgress(Math.min(0.99, wc.timestamp / (end || 1)));
       // a los 45 cuadros sin una sola cara, este método no sirve en este equipo
       if (tried === 45 && found === 0 && mi < modes.length - 1) { retry = true; break; }
@@ -225,16 +231,17 @@ function planOnce(an, opts) {
   const lx = zeroPhase(gx, 0.04), ly = zeroPhase(gy, 0.04);
   // al leer hacia abajo los párpados bajan y el modelo lo confunde con medio parpadeo: comparo con lo normal de esta persona
   const medAll = (a) => { const v = Array.from(a).filter((_, i) => valid[i]).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
-  const blinkBase = medAll(blink), openBase = Math.max(0.05, medAll(open));
+  const ST = opts.stats || null; // estadísticas de todo el video (sacadas de un vistazo rápido) cuando se planea por tramos
+  const blinkBase = ST ? ST.blinkBase : medAll(blink), openBase = ST ? ST.openBase : Math.max(0.05, medAll(open));
   const closed = (i) => Math.max(clamp01((blink[i] - blinkBase - 0.06) / 0.12), clamp01((0.88 - open[i] / openBase) / 0.18));
   const med = (a) => { const v = Array.from(a).filter((_, i) => valid[i] && closed(i) < 0.5).sort((p, q) => p - q); return v.length ? v[Math.floor(v.length / 2)] : 0; };
-  const textC = opts.calib && opts.calib.text ? opts.calib.text : { x: med(gx), y: med(gy) };
-  let camC = opts.calib && opts.calib.cam ? opts.calib.cam : { x: textC.x, y: textC.y - 0.07 };
-  camC = { x: camC.x, y: camC.y + (opts.heightOffset || 0) };
-  const headBase = opts.calib && opts.calib.head ? opts.calib.head : { x: med(hx), y: med(hy) };
+  const textC = ST ? ST.textC : opts.calib && opts.calib.text ? opts.calib.text : { x: med(gx), y: med(gy) };
+  let camC = ST ? ST.camC : opts.calib && opts.calib.cam ? opts.calib.cam : { x: textC.x, y: textC.y - 0.07 };
+  if (!ST) camC = { x: camC.x, y: camC.y + (opts.heightOffset || 0) };
+  const headBase = ST ? ST.headBase : opts.calib && opts.calib.head ? opts.calib.head : { x: med(hx), y: med(hy) };
   // dispersión normal de lectura (para reconocer miradas a propósito)
-  const spreadX = Math.max(0.03, quant(Array.from(gx).map((v) => Math.abs(v - textC.x)), 0.9));
-  const spreadY = Math.max(0.025, quant(Array.from(gy).map((v) => Math.abs(v - textC.y)), 0.9));
+  const spreadX = ST ? ST.spreadX : Math.max(0.03, quant(Array.from(gx).map((v) => Math.abs(v - textC.x)), 0.9));
+  const spreadY = ST ? ST.spreadY : Math.max(0.025, quant(Array.from(gy).map((v) => Math.abs(v - textC.y)), 0.9));
   const k = opts.naturalness ?? 0.12, S = opts.strength ?? 1;
   const out = new Array(n);
   let w = 0;
@@ -265,7 +272,7 @@ function planOnce(an, opts) {
     const cl = (v) => Math.max(-0.01, Math.min(0.01, v));
     out[i] = { t: F[i].t, dx, dy, w, hd: opts.hd ? 1 : 0, mx: cl(mic * (gx[i] - sx[i])), my: cl(mic * (gy[i] - sy[i])) };
   }
-  return { plan: out, camC, textC, coverage: valid.filter(Boolean).length / Math.max(1, n) };
+  return { plan: out, camC, textC, coverage: valid.filter(Boolean).length / Math.max(1, n), stats: { blinkBase, openBase, textC, camC, headBase, spreadX, spreadY } };
 }
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 function quant(arr, q) { const v = arr.slice().sort((a, b) => a - b); return v.length ? v[Math.floor((v.length - 1) * q)] : 0; }
@@ -647,3 +654,4 @@ export async function previewFrames(file, an, planRes, idxs, { donor = null } = 
   }
   return out;
 }
+
